@@ -534,12 +534,8 @@ impl ApplicationHandler for Canvas {
 /// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out, redrawing as fast as the GPU allows. The fps, frame time,
 /// zoom and screens drawn are printed and shown in the title once per second. A `primeiro quadro` line is printed once the
 /// first frame is drawn. The wgpu backend and adapter
-/// follow `WGPU_BACKEND` (e.g. `dx12`) and `WGPU_ADAPTER_NAME`; on Windows an unset `WGPU_BACKEND` means `dx12`,
-/// because Vulkan on Intel integrated GPUs starts slowly and at times not at all.
+/// follow `WGPU_BACKEND` (e.g. `vulkan`) and `WGPU_ADAPTER_NAME`; an unset `WGPU_BACKEND` means the platform's own API.
 fn main() {
-    if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
-        unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
-    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (files, origins, flow_folder, overlay, anchors): (Vec<String>, _, _, (_, Vec<Option<Scene>>, Vec<_>, Vec<ImageData>), _) = match args.as_slice() {
         [folder] if Path::new(folder).join("flow.json").is_file() => {
