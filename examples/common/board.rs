@@ -188,7 +188,6 @@ pub fn bake_one(scene: &Scene, scale: f64) -> ImageData {
     }
 }
 
-/// A loaded screen: its recorded display list and its textures rasterized at `TINY`, `QUARTER` and `LOD` scale.
 pub struct Baked {
     pub scene: Arc<Scene>,
     pub tiny: ImageData,
@@ -204,7 +203,7 @@ impl Baked {
 }
 
 /// Settles `doc` with [`settle`], records its paint with [`paint`] and rasterizes its `TINY`, `QUARTER` and `LOD`
-/// textures.
+/// textures, returning the display list as `scene` and the textures as `tiny`, `quarter` and `lod`.
 pub fn baked(doc: &mut HtmlDocument) -> Baked {
     settle(doc);
     let scene = paint(doc);

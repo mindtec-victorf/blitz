@@ -117,13 +117,12 @@ struct Canvas {
     first: bool,
 }
 
-/// The camera `(zoom, pan_x, pan_y)` and the `width` x `height` window size the loader threads read to pick the
-/// next screen to load, and whether they may start loading.
 type View = ((f64, f64, f64), f64, f64, bool);
 
 /// Starts one thread per spare CPU core that loads every screen of `files` (laid out at `origins`) inside the
 /// Tokio runtime `handle`, sending each as `(index, screen)` to `out` and then calling `wake`. The threads wait until
-/// `view` lets them start. Each thread takes next the screen not yet taken whose centre is nearest the centre of the
+/// `view`, which holds the camera `(zoom, pan_x, pan_y)`, the window width and height and whether loading may
+/// start, lets them start. Each thread takes next the screen not yet taken whose centre is nearest the centre of the
 /// view in `view`, so the screens in sight load first, and sends it once its resources have arrived or after
 /// `FIRST_WAIT`, whichever comes first. A screen sent with resources still on the way is sent again once they have
 /// all arrived or `LATE_WAIT` has passed, checked between the screens the thread takes next and, once none is left,
