@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use anyrender::{PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
 use render::BlitzDomPainter;
+pub use render::PaintPart;
 
 const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
     feature = "font-embolden",
@@ -32,6 +33,30 @@ const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
 
 /// Pre-computed `Scene`s for each CustomWidget, keyed by `(document id, node id)`
 type CustomWidgetSceneMap = HashMap<(usize, NodeId), Scene>;
+
+/// Paints only `part` of element `node_id` of `doc` (see [`PaintPart`]), where [`paint_scene`] with the same arguments
+/// would draw it, with its ancestors' transforms, clips, opacity, filters and blending but nothing else of theirs, and
+/// none of its descendants: no canvas background and no scrollbars. Styles and layout must be resolved.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_part(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+    node_id: NodeId,
+    part: PaintPart,
+) {
+    #[allow(unused_mut)]
+    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
+    #[cfg(feature = "custom-widget")]
+    build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
+    BlitzDomPainter::new(doc, scale, width, height, x_offset as f64, y_offset as f64, &custom_widget_scenes)
+        .only(node_id, part)
+        .paint_scene(scene);
+}
 
 /// Paint a [`blitz_dom::BaseDocument`] by pushing drawing commands into
 /// an impl [`anyrender::PaintScene`].

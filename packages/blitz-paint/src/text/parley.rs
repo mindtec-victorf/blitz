@@ -22,13 +22,15 @@ use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 /// background sits behind the text.
 ///
 /// The inline root's own background is painted separately (as a normal block box), so
-/// runs belonging to the root are skipped to avoid drawing it twice.
+/// runs belonging to the root are skipped to avoid drawing it twice. With `only`, just the
+/// background of that node is drawn.
 pub(crate) fn draw_inline_backgrounds<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
     transform: Affine,
     inline_root_id: NodeId,
+    only: Option<NodeId>,
 ) {
     for line in lines {
         for item in line.items() {
@@ -37,7 +39,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             };
 
             let node_id = glyph_run.style().brush.id;
-            if node_id == inline_root_id {
+            if node_id == inline_root_id || only.is_some_and(|only| only != node_id) {
                 continue;
             }
 
@@ -97,6 +99,7 @@ pub(crate) struct DrawTextContext {
 pub(crate) struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
+    pub only: Option<NodeId>,
 }
 
 pub(crate) fn stroke_text<'a>(
@@ -111,6 +114,7 @@ pub(crate) fn stroke_text<'a>(
     let TextPaintOptions {
         scale,
         brush_override,
+        only,
     } = options;
     let DrawTextContext {
         stack,
@@ -190,8 +194,9 @@ pub(crate) fn stroke_text<'a>(
                 .last()
                 .map(|e| (e.fill_color, e.text_shadows.clone()))
                 .unwrap_or((Color::BLACK, None));
-            let fill_color = brush_override.unwrap_or(fill_color);
-            let shadows = shadows.filter(|_| brush_override.is_none());
+            let keep = only.is_none_or(|only| doc.nearest_non_anonymous_ancestor(style.brush.id) == Some(only));
+            let fill_color = if keep { brush_override.unwrap_or(fill_color) } else { Color::TRANSPARENT };
+            let shadows = shadows.filter(|_| brush_override.is_none() && keep);
             line_has_shadows |= shadows.is_some();
             run_records.push(RunRecord {
                 fill_color,
@@ -217,7 +222,7 @@ pub(crate) fn stroke_text<'a>(
             let run_x0 = glyph_run.offset() as f64;
             let run_x1 = run_x0 + glyph_run.advance() as f64;
 
-            for entry in stack.iter() {
+            for entry in stack.iter().filter(|_| keep) {
                 if entry.decoration.is_none() {
                     continue;
                 }
@@ -249,7 +254,7 @@ pub(crate) fn stroke_text<'a>(
             }
 
             // A text input's editor underlines the text an input method is composing.
-            if style.underline.is_some() {
+            if keep && style.underline.is_some() {
                 let acc = composing.get_or_insert_with(|| LineDecoration {
                     node_id: run_node_id,
                     deco: ResolvedDecoration::composition_underline(fill_color),

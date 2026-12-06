@@ -57,62 +57,6 @@ use taffy::Layout;
 /// element's own content.
 pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
 
-/// A view of the track positions reported by taffy in physical (left-to-right /
-/// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
-/// containers is physically reversed.
-#[derive(Clone, Copy)]
-pub(crate) struct PhysicalTracks<'a> {
-    positions: &'a [taffy::Line<f32>],
-    reversed: bool,
-}
-
-impl<'a> PhysicalTracks<'a> {
-    pub(crate) fn from_tracks<S: taffy::CheapCloneStr>(
-        tracks: &'a taffy::DetailedGridTracksInfo<S>,
-    ) -> Self {
-        let positions = tracks.positions.as_slice();
-        let reversed = positions
-            .first()
-            .zip(positions.last())
-            .is_some_and(|(first, last)| first.start > last.start);
-        Self {
-            positions,
-            reversed,
-        }
-    }
-
-    fn get(self, index: usize) -> taffy::Line<f32> {
-        if self.reversed {
-            self.positions[self.positions.len() - 1 - index]
-        } else {
-            self.positions[index]
-        }
-    }
-
-    /// Iterate track positions in physical order
-    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = taffy::Line<f32>> + 'a {
-        (0..self.positions.len()).map(move |index| self.get(index))
-    }
-
-    /// The physical start position of the first track
-    pub(crate) fn origin(self) -> f32 {
-        if self.positions.is_empty() {
-            0.0
-        } else {
-            self.get(0).start
-        }
-    }
-
-    /// Total distance from the start of the first track to the end of the last track
-    pub(crate) fn span(self) -> f32 {
-        if self.positions.is_empty() {
-            0.0
-        } else {
-            self.get(self.positions.len() - 1).end - self.get(0).start
-        }
-    }
-}
-
 /// A short-lived struct which holds a bunch of parameters for rendering a scene so
 /// that we don't have to pass them down as parameters
 pub struct BlitzDomPainter<'dom, 'a> {
@@ -139,6 +83,15 @@ pub struct BlitzDomPainter<'dom, 'a> {
 
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
+    pub(crate) only: Option<(NodeId, PaintPart)>,
+}
+
+/// One part of what an element paints on its own, without its descendants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaintPart {
+    Box,
+    Image,
+    Text,
 }
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
@@ -195,7 +148,41 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
             custom_widget_scenes,
+            only: None,
         }
+    }
+
+    /// Restricts painting to `part` of element `node_id`: ancestors still apply their transforms, clips, opacity, filters
+    /// and blending, but nothing else draws. [`PaintPart::Box`] draws the element's outline, shadows, background (colour
+    /// and images) and borders, or for an inline element its background behind its text; [`PaintPart::Image`] its replaced
+    /// content (image, SVG, widget, sub-document, form control); [`PaintPart::Text`] the text whose nearest
+    /// non-anonymous styling node it is (its own text, not that of its child elements), its text input text and its
+    /// list marker. Neither text selection nor scrollbars are drawn, nor the canvas background, except for the box of the
+    /// element whose background it is.
+    pub fn only(mut self, node_id: NodeId, part: PaintPart) -> Self {
+        self.only = Some((node_id, part));
+        self
+    }
+
+    /// Whether `part` of `node` is drawn: always without a restriction from [`Self::only`], otherwise only for the
+    /// chosen element, or for its anonymous block boxes when the part is [`PaintPart::Text`].
+    fn paints(&self, node: &Node, part: PaintPart) -> bool {
+        match self.only {
+            None => true,
+            Some((target, p)) => {
+                p == part
+                    && (node.id == target
+                        || (part == PaintPart::Text
+                            && node.is_anonymous()
+                            && self.dom.nearest_non_anonymous_ancestor(node.id) == Some(target)))
+            }
+        }
+    }
+
+    /// Whether the descendants of `node` are visited: always, except below the element chosen with [`Self::only`],
+    /// where only its anonymous block boxes are, for [`PaintPart::Text`].
+    fn paints_children(&self, node: &Node) -> bool {
+        self.only.is_none_or(|(target, part)| node.id != target || part == PaintPart::Text)
     }
 
     /// Draw the current tree to current render surface
@@ -232,7 +219,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     .resolve_to_absolute(&current_color)
             });
 
-        if let Some(bg_color) = background_color {
+        let paints_canvas = match self.only {
+            None => true,
+            Some((target, part)) => part == PaintPart::Box && Some(target) == self.canvas_background_node_id,
+        };
+        if let Some(bg_color) = background_color.filter(|_| paints_canvas) {
             let bg_color = bg_color.as_srgb_color();
             let rect = Rect::from_origin_size(
                 (self.initial_x, self.initial_y),
@@ -339,6 +330,35 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     /// The axes in which a node clips its overflow.
+    /// The product of the `opacity` of the rows and row groups that hold `node` when it is a table cell, and 1.0 for
+    /// any other node. Rows and row groups paint no box of their own, so their opacity reaches the screen through the
+    /// cells they hold.
+    fn table_track_opacity(&self, node: &Node, styles: &ComputedValues) -> f32 {
+        if styles.clone_display().inside() != DisplayInside::TableCell {
+            return 1.0;
+        }
+        let tree = self.dom.as_ref().tree();
+        let mut opacity = 1.0;
+        let mut current = node.parent;
+        while let Some(parent) = current.map(|id| &tree[id]) {
+            let Some(parent_styles) = parent.primary_styles() else {
+                break;
+            };
+            if !matches!(
+                parent_styles.clone_display().inside(),
+                DisplayInside::TableRow
+                    | DisplayInside::TableRowGroup
+                    | DisplayInside::TableHeaderGroup
+                    | DisplayInside::TableFooterGroup
+            ) {
+                break;
+            }
+            opacity *= parent_styles.get_effects().opacity;
+            current = parent.parent;
+        }
+        opacity
+    }
+
     fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> BlitzPoint<bool> {
         if self.root_element_id == Some(node.id) {
             return BlitzPoint { x: false, y: false };
@@ -423,6 +443,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     TextPaintOptions {
                         scale: self.scale,
                         brush_override: Some(Color::BLACK),
+                        only: None,
                     },
                     node.id,
                     &mut self.draw_text_context.borrow_mut(),
@@ -485,7 +506,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
 
         let effects = styles.get_effects();
-        let opacity = effects.opacity;
+        let opacity = effects.opacity * self.table_track_opacity(node, &styles);
         if opacity == 0.0 {
             return;
         }
@@ -635,8 +656,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let paints_own_box = !node.is_inline_with_only_block_children();
 
-        cx.draw_outline(scene);
-        if paints_own_box {
+        let paints_box = self.paints(node, PaintPart::Box);
+        let paints_image = self.paints(node, PaintPart::Image);
+        let paints_text = self.paints(node, PaintPart::Text);
+        let paints_children = self.paints_children(node);
+
+        if paints_box {
+            cx.draw_outline(scene);
+        }
+        if paints_own_box && paints_box {
             cx.draw_outset_box_shadow(scene);
         }
 
@@ -694,13 +722,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     filter,
                     backdrop_filter,
                     |scene| {
-                        if paints_own_box {
+                        if paints_own_box && paints_box {
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
                         }
-                        cx.draw_table_row_backgrounds(scene);
-                        cx.draw_table_borders(scene);
-                        if paints_own_box {
+                        if paints_box {
+                            cx.draw_table_row_backgrounds(scene);
+                            cx.draw_table_borders(scene);
+                        }
+                        if paints_own_box && paints_box {
                             cx.draw_border(scene);
                         }
                         cx.stroke_devtools(scene);
@@ -730,24 +760,32 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 };
 
                                 cx.transform = self.scrolled_transform(node, cx.transform);
-                                cx.draw_image(scene);
-                                #[cfg(feature = "svg")]
-                                cx.draw_svg(scene);
-                                #[cfg(feature = "custom-widget")]
-                                cx.draw_custom_widget(scene);
-                                cx.draw_sub_document(scene);
-                                cx.draw_input(scene);
-                                cx.draw_text_input_text(scene, content_position);
-                                cx.draw_inline_layout(scene, content_position);
-                                cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
+                                if paints_image {
+                                    cx.draw_image(scene);
+                                    #[cfg(feature = "svg")]
+                                    cx.draw_svg(scene);
+                                    #[cfg(feature = "custom-widget")]
+                                    cx.draw_custom_widget(scene);
+                                    cx.draw_sub_document(scene);
+                                    cx.draw_input(scene);
+                                }
+                                if paints_text {
+                                    cx.draw_text_input_text(scene, content_position);
+                                    cx.draw_marker(scene, content_position);
+                                }
+                                if self.only.is_none_or(|(_, part)| part != PaintPart::Image) {
+                                    cx.draw_inline_layout(scene, content_position);
+                                }
+                                if paints_children {
+                                    cx.draw_children(scene, cx.transform, child_clip_rect);
+                                }
                             },
                         );
 
                         // Overlay scrollbars, drawn unscrolled above the
                         // clipped content.
                         #[cfg(feature = "scrollbars")]
-                        {
+                        if self.only.is_none() {
                             cx.transform = unscrolled_transform;
                             cx.draw_scrollbars(scene);
                         }
@@ -1042,16 +1080,14 @@ impl ElementCx<'_, '_> {
 
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                transform,
-                self.node.id,
-            );
+            match self.context.only {
+                None => crate::text::draw_inline_backgrounds(scene, text_layout.layout.lines(), self.context.dom, transform, self.node.id, None),
+                Some((target, PaintPart::Box)) => crate::text::draw_inline_backgrounds(scene, text_layout.layout.lines(), self.context.dom, transform, self.node.id, Some(target)),
+                Some(_) => {}
+            }
 
             // Render text selection highlight (if any) using cached selection ranges
-            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
+            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id).filter(|_| self.context.only.is_none()) {
                 crate::text::draw_text_selection(
                     scene,
                     &text_layout.layout,
@@ -1061,7 +1097,11 @@ impl ElementCx<'_, '_> {
                 );
             }
 
-            // Render text
+            let only = match self.context.only {
+                None => None,
+                Some((target, PaintPart::Text)) => Some(target),
+                Some(_) => return,
+            };
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
                 scene,
@@ -1071,6 +1111,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    only,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1134,15 +1175,30 @@ impl ElementCx<'_, '_> {
             }
 
             // Render text
+            let placeholder = input_data
+                .placeholder
+                .as_ref()
+                .filter(|_| input_data.editor.raw_text().is_empty());
+            let (layout, brush_override) = match placeholder {
+                Some(placeholder) => (
+                    placeholder.editor.try_layout(),
+                    Some(placeholder.style.get_inherited_text().color.as_srgb_color()),
+                ),
+                None => (input_data.editor.try_layout(), None),
+            };
+            let Some(layout) = layout else {
+                return;
+            };
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
                 scene,
-                input_data.editor.try_layout().unwrap().lines(),
+                layout.lines(),
                 self.context.dom,
                 transform,
                 TextPaintOptions {
                     scale: self.scale,
-                    brush_override: None,
+                    brush_override,
+                    only: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1202,6 +1258,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    only: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1418,8 +1475,8 @@ impl ElementCx<'_, '_> {
                 height: height as f32,
             };
             let object_size = taffy::Size {
-                width: image.width as f32,
-                height: image.height as f32,
+                width: image.natural_width as f32,
+                height: image.natural_height as f32,
             };
             let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
@@ -1433,8 +1490,8 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let x_scale = paint_size.width as f64 / image.width as f64;
+            let y_scale = paint_size.height as f64 / image.height as f64;
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })
