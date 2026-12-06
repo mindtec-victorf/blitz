@@ -38,7 +38,7 @@ pub(crate) fn stamped_request(url: Url, signal: Option<&AbortSignal>) -> Request
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    Image(ImageType, crate::node::RasterImageData),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
@@ -558,24 +558,63 @@ impl NetHandler for ResourceHandler<ImageHandler> {
     }
 }
 
+/// The longest side, in pixels, that a decoded raster image keeps in memory.
+const MAX_RASTER_SIDE: u32 = 1024;
+
+/// Converts a decoded `image` to RGBA8 raster data whose natural size is the image's own size, with its pixels
+/// scaled down (aspect ratio kept, area averaging) so that neither side exceeds [`MAX_RASTER_SIDE`].
+fn downscaled_raster(image: image::DynamicImage) -> crate::node::RasterImageData {
+    let (natural_width, natural_height) = (image.width(), image.height());
+    let image = if natural_width.max(natural_height) > MAX_RASTER_SIDE {
+        image.thumbnail(MAX_RASTER_SIDE, MAX_RASTER_SIDE)
+    } else {
+        image
+    };
+    crate::node::RasterImageData::new(image.width(), image.height(), Arc::new(image.into_rgba8().into_raw()))
+        .with_natural_size(natural_width, natural_height)
+}
+
+/// Decodes `bytes` as an RGB or greyscale JPEG with a longest side above [`MAX_RASTER_SIDE`] at the smallest
+/// IDCT scale (1/2, 1/4 or 1/8) that still covers that side, then finishes with [`downscaled_raster`] while keeping
+/// the JPEG's full size as the natural size. Returns `None` for other formats, smaller or CMYK images, or a decoding
+/// error, so the caller decodes them in full.
+fn scaled_jpeg(bytes: &[u8]) -> Option<crate::node::RasterImageData> {
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let (natural_width, natural_height) = (u32::from(info.width), u32::from(info.height));
+    let longest = natural_width.max(natural_height);
+    if longest <= MAX_RASTER_SIDE {
+        return None;
+    }
+    let side = |n: u32| (n * MAX_RASTER_SIDE).div_ceil(longest) as u16;
+    let (width, height) = decoder.scale(side(natural_width), side(natural_height)).ok()?;
+    let pixels = decoder.decode().ok()?;
+    let (width, height) = (u32::from(width), u32::from(height));
+    let image = match decoder.info()?.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(width, height, pixels)?),
+        jpeg_decoder::PixelFormat::L8 => image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(width, height, pixels)?),
+        _ => return None,
+    };
+    Some(downscaled_raster(image).with_natural_size(natural_width, natural_height))
+}
+
 impl ImageHandler {
+    /// Decodes `bytes` as a raster image (scaled down by [`downscaled_raster`]) or, failing that, as SVG. Raster
+    /// decodes run one at a time across the process, so at most one full-size decoded image is in memory at once.
     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .expect("IO errors impossible with Cursor")
-            .decode()
-        {
-            Ok(image) => {
-                let width = image.width();
-                let height = image.height();
-                let raw_rgba8_data = image.into_rgba8().into_raw();
-                return Ok(Resource::Image(
-                    self.kind,
-                    width,
-                    height,
-                    Arc::new(raw_rgba8_data),
-                ));
-            }
+        static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let decoding = DECODE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = scaled_jpeg(&bytes).map(Ok).unwrap_or_else(|| {
+            image::ImageReader::new(Cursor::new(&bytes))
+                .with_guessed_format()
+                .expect("IO errors impossible with Cursor")
+                .decode()
+                .map(downscaled_raster)
+        });
+        drop(decoding);
+        let image_err = match decoded {
+            Ok(raster) => return Ok(Resource::Image(self.kind, raster)),
             Err(e) => e.to_string(),
         };
 
@@ -601,6 +640,16 @@ impl ImageHandler {
 mod tests {
     use super::*;
     use style::stylesheets::AllowImportRules;
+
+    /// A raster larger than [`MAX_RASTER_SIDE`] keeps its full size as the natural size and stores pixels whose
+    /// longest side is [`MAX_RASTER_SIDE`], with the aspect ratio kept.
+    #[test]
+    fn large_raster_keeps_natural_size_with_fewer_pixels() {
+        let raster = downscaled_raster(image::DynamicImage::new_rgb8(4000, 2000));
+        assert_eq!((raster.natural_width, raster.natural_height), (4000, 2000));
+        assert_eq!((raster.width, raster.height), (MAX_RASTER_SIDE, MAX_RASTER_SIDE / 2));
+        assert_eq!(raster.data.len(), (MAX_RASTER_SIDE * MAX_RASTER_SIDE / 2 * 4) as usize);
+    }
 
     /// The source picked from the `src` list of each `@font-face` rule in `css`
     fn preferred_sources(css: &str) -> Vec<Option<(String, FontFaceSourceFormatKeyword)>> {

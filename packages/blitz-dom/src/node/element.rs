@@ -902,14 +902,27 @@ pub struct RasterImageData {
     pub height: u32,
     /// The raw image data in RGBA8 format
     pub data: Blob<u8>,
+    pub natural_width: u32,
+    pub natural_height: u32,
 }
 impl RasterImageData {
+    /// Creates raster data from `width` x `height` RGBA8 pixels in `data`, with a natural (CSS intrinsic) size equal
+    /// to the pixel size.
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
         Self {
             width,
             height,
             data: Blob::new(data),
+            natural_width: width,
+            natural_height: height,
         }
+    }
+
+    /// Returns this raster data with a natural (CSS intrinsic) size of `natural_width` x `natural_height`, used by
+    /// layout, `object-fit` and `background-size` in place of the pixel size, so the pixels may be stored smaller
+    /// than the image they stand for.
+    pub fn with_natural_size(self, natural_width: u32, natural_height: u32) -> Self {
+        Self { natural_width, natural_height, ..self }
     }
 }
 
