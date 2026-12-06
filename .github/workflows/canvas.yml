@@ -1,0 +1,62 @@
+name: canvas
+
+on:
+  push:
+    branches:
+      - canvas
+  workflow_dispatch:
+
+jobs:
+  canvas:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libfontconfig1-dev mesa-vulkan-drivers xvfb
+      - name: Build
+        run: cargo build --release --example canvas_window
+      - name: Tests
+        run: cargo test --release --example canvas_window --example layers
+      - name: Board drawn on the CPU
+        run: CANVAS_SHOT=board-${{ runner.os }}.png target/release/examples/canvas_window examples/assets/flow-demo
+      - name: Board drawn on the GPU
+        run: |
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a "$@"; else "$@"; fi; }
+          CANVAS_ANIMATE=1 run target/release/examples/canvas_window examples/assets/flow-demo > gpu-${{ runner.os }}.log 2>&1 &
+          pid=$!
+          sleep 40
+          kill $pid 2>/dev/null || true
+          cat gpu-${{ runner.os }}.log
+          grep -q "primeiro quadro" gpu-${{ runner.os }}.log
+      - name: Mac package for testers
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --example canvas_window --target x86_64-apple-darwin
+          mkdir -p pacote
+          lipo -create target/release/examples/canvas_window target/x86_64-apple-darwin/release/examples/canvas_window -output pacote/canvas_window
+          cp -R examples/assets/flow-demo pacote/
+          cp examples/medir_canvas.sh pacote/
+          chmod +x pacote/canvas_window pacote/medir_canvas.sh
+          tar -czf canvas-mac.tar.gz pacote
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: canvas-${{ runner.os }}
+          path: |
+            board-*.png
+            gpu-*.log
+            canvas-mac.tar.gz
+          if-no-files-found: ignore
