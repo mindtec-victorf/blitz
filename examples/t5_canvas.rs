@@ -4,7 +4,7 @@ mod board;
 use anyrender::{ImageRenderer, Scene};
 use anyrender_vello::VelloImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use board::{bake, board_size, draw_board, grid, record, sweep_camera};
+use board::{LOD, bake, board_size, draw_board, grid, record, sweep_camera};
 use std::{path::Path, time::Instant};
 
 const VW: u32 = 1920;
@@ -29,7 +29,8 @@ fn bench<R: ImageRenderer>(
         let cam = sweep_camera(i as f64 / frames as f64, bw, bh, VW as f64, VH as f64);
         let t = Instant::now();
         let mut drawn = 0;
-        r.render_to_vec(|p| drawn = draw_board(p, scenes, &origins, lod, |_| None, cam, VW as f64, VH as f64), &mut buf);
+        let texture = |k: usize| lod.filter(|_| cam.0 <= LOD).map(|t| (&t[k], LOD));
+        r.render_to_vec(|p| drawn = draw_board(p, &origins, texture, |k| scenes.get(k), cam, VW as f64, VH as f64), &mut buf);
         times.push(t.elapsed().as_secs_f64() * 1000.0);
         drawn_total += drawn;
         if i == 0 || i == frames / 2 || i == frames - 1 {
