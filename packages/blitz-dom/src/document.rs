@@ -7,7 +7,7 @@ use crate::net::{
     ImageHandler, Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler,
     StylesheetLoader,
 };
-use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
+use crate::node::{ImageData, NodeFlags, SpecialElementData, Status, TextBrush};
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
@@ -58,7 +58,8 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
-use style::selector_parser::ServoElementSnapshot;
+use style::selector_parser::{PseudoElement, ServoElementSnapshot};
+use style::stylist::RuleInclusion;
 use style::servo_arc::Arc as ServoArc;
 use style::values::GenericAtomIdent;
 use style::values::computed::UserSelect;
@@ -1594,9 +1595,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data) => {
+            Resource::Image(_kind, raster) => {
                 // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+                let image = ImageData::Raster(raster);
 
                 let Some(url) = res.resolved_url.as_ref() else {
                     return;
@@ -2625,6 +2626,32 @@ impl BaseDocument {
 
     /// Invalidate the styles that a change to the stylist's device affects.
     /// `viewport_units_changed` is whether styles that used viewport units need recomputing.
+    /// Returns the computed style of the lazily cascaded pseudo-element `pseudo` (such as `::placeholder`) of the
+    /// element `node_id`: the rules that target it over what it inherits from the element, or only what it inherits
+    /// when no rule targets it. Returns `None` when the element has no style yet or `pseudo` is cascaded eagerly.
+    pub fn lazy_pseudo_style(
+        &self,
+        node_id: NodeId,
+        pseudo: &PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        if !pseudo.is_lazy() {
+            return None;
+        }
+        let node = self.get_node(node_id)?;
+        let originating = node.primary_styles()?;
+        let guard = self.guard.read();
+        let guards = StylesheetGuards::same(&guard);
+        self.stylist.lazily_compute_pseudo_element_style(
+            &guards,
+            BlitzNode(node),
+            pseudo,
+            RuleInclusion::All,
+            &originating,
+            false,
+            None,
+        )
+    }
+
     fn restyle_for_device_change(&mut self, viewport_units_changed: bool) {
         let origins = {
             let guard = &self.guard;
@@ -2786,8 +2813,56 @@ impl BaseDocument {
         }
     }
 
-    /// Computes the size and position of the `Node` relative to the viewport
+    /// `rect`, in viewport coordinates as laid out inside `node_id`, mapped through the CSS transforms of `node_id`
+    /// and of each of its ancestors, each about the origin of its own border box: the bounding box of the four mapped
+    /// corners, snapped to layout units. A rect with no transformed node in that chain comes back as it went in.
+    pub fn transform_rect_to_viewport(&self, node_id: NodeId, rect: BoundingRect) -> BoundingRect {
+        let scale = self.viewport.scale_f64();
+        let mut corners = [
+            (rect.x, rect.y),
+            (rect.x + rect.width, rect.y),
+            (rect.x, rect.y + rect.height),
+            (rect.x + rect.width, rect.y + rect.height),
+        ];
+        let mut transformed = false;
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            let Some(node) = self.get_node(id) else { break };
+            if let Some(t) = node.transform().as_deref() {
+                let (pos, _) = self.physical_unrounded_geometry(id);
+                let scroll = self.client_scroll_offset(node);
+                let (ox, oy) = (pos.x as f64 - scroll.x, pos.y as f64 - scroll.y);
+                for corner in corners.iter_mut() {
+                    let p = *t * kurbo::Point::new((corner.0 - ox) * scale, (corner.1 - oy) * scale);
+                    *corner = (ox + p.x / scale, oy + p.y / scale);
+                }
+                transformed = true;
+            }
+            current = node.parent;
+        }
+        if !transformed {
+            return rect;
+        }
+        let (x0, x1) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| (a.min(c.0), b.max(c.0)));
+        let (y0, y1) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| (a.min(c.1), b.max(c.1)));
+        BoundingRect {
+            x: snap_to_layout_unit(x0),
+            y: snap_to_layout_unit(y0),
+            width: snap_to_layout_unit(x1 - x0),
+            height: snap_to_layout_unit(y1 - y0),
+        }
+    }
+
+    /// Computes the size and position of the `Node` relative to the viewport, as
+    /// [`Self::transform_rect_to_viewport`] maps its [`Self::layout_client_rect`] through CSS transforms.
     pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
+        self.layout_client_rect(node_id)
+            .map(|rect| self.transform_rect_to_viewport(node_id, rect))
+    }
+
+    /// The border box of the `Node` relative to the viewport as laid out, before any CSS transform (for a
+    /// non-atomic inline element, the union of its line-box fragments).
+    pub fn layout_client_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
         // Non-atomic inline elements have no layout box of their own: return
         // the union of their per-line-box fragment rects.
         if let Some(rects) = self.inline_fragment_rects(node_id) {
@@ -2869,12 +2944,12 @@ impl BaseDocument {
     }
 
     /// Computes the sizes and positions of the `Node`'s box fragments relative to the
-    /// viewport (CSSOM `getClientRects()` semantics). Nodes with their own layout box
+    /// viewport through CSS transforms (CSSOM `getClientRects()` semantics). Nodes with their own layout box
     /// return a single rect. Non-atomic inline elements (which are laid out as style
     /// spans within an inline root's text layout) return one rect per line box.
     pub fn node_client_rects(&self, node_id: NodeId) -> Vec<BoundingRect> {
         match self.inline_fragment_rects(node_id) {
-            Some(rects) => rects.collect(),
+            Some(rects) => rects.map(|rect| self.transform_rect_to_viewport(node_id, rect)).collect(),
             None => self.get_client_bounding_rect(node_id).into_iter().collect(),
         }
     }

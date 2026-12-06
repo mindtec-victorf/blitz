@@ -1505,7 +1505,10 @@ impl Node {
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
     /// thumb under the point into `scrollbar` during the same descent (so
     /// thumb hit-testing shares the exact coordinate handling — transforms
-    /// included — of every other hit test).
+    /// included — of every other hit test). An element whose transform has no
+    /// inverse (e.g. `scaleX(0)`) is flattened to nothing, so neither it nor its
+    /// descendants are hit. A box covers its left and top edges but not its right
+    /// and bottom ones, so a point on the line two boxes share hits only one of them.
     pub(crate) fn hit_inner(
         &self,
         x: f32,
@@ -1537,15 +1540,18 @@ impl Node {
 
         if let Some(t) = self.transform().as_deref() {
             let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return None;
+            }
             x = (p.x / scale) as f32;
             y = (p.y / scale) as f32;
         }
 
         let size = self.final_layout().size;
         let matches_self = !(x < self.scroll_offset().x as f32
-            || x > size.width + self.scroll_offset().x as f32
+            || x >= size.width + self.scroll_offset().x as f32
             || y < self.scroll_offset().y as f32
-            || y > size.height + self.scroll_offset().y as f32);
+            || y >= size.height + self.scroll_offset().y as f32);
 
         let layout = self.final_layout();
         let overflow_rect = layout.scrollable_overflow_rect;
