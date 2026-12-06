@@ -343,3 +343,4 @@ winit = { workspace = true }
 [patch.crates-io]
 parley_engine = { path = "third_party/parley_engine" }
 taffy = { path = "third_party/taffy" }
+anyrender_vello_gpu = { path = "third_party/anyrender_vello_gpu" }
