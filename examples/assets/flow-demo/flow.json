@@ -1,0 +1,6 @@
+{"version":1,"screens":[
+ {"id":"login","file":"login.html","label":"Login"},
+ {"id":"lista","file":"lista.html","label":"Lista"},
+ {"id":"detalhe","file":"detalhe.html","label":"Detalhe"}],
+ "decisions":[{"id":"ok","label":"Senha certa?","from":"login"}],
+ "edges":[{"id":"e1","from":"ok","to":"lista","label":"sim"},{"id":"e2","from":"lista","to":"detalhe"}]}
