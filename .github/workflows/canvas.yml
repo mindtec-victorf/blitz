@@ -38,6 +38,7 @@ jobs:
           pid=$!
           sleep 40
           kill $pid 2>/dev/null || true
+          pkill -f canvas_window 2>/dev/null || taskkill //F //IM canvas_window.exe 2>/dev/null || true
           cat gpu-${{ runner.os }}.log
           grep -q "primeiro quadro" gpu-${{ runner.os }}.log
       - name: Mac package for testers
