@@ -316,8 +316,16 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         })
     }
 
+    /// The border widths of the box. A table cell in a table with `border-collapse: collapse` has zero borders:
+    /// the table lays collapsed borders out as tracks between its cells.
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        if self.style.clone_display().inside() == stylo::DisplayInside::TableCell
+            && self.style.clone_border_collapse()
+                == style::computed_values::border_collapse::T::Collapse
+        {
+            return taffy::Rect::zero();
+        }
         let border_styles = self.style.get_border();
         self.rect(taffy::Rect {
             left: convert::border(

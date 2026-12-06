@@ -6,6 +6,7 @@ use stylo_taffy::CopyStyleGetters;
 
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
+use style::color::AbsoluteColor;
 use style::properties::style_structs::Border;
 use style::servo_arc::Arc as ServoArc;
 use style::typed_om::NumericBaseType;
@@ -50,6 +51,8 @@ pub struct TableContext {
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
+    pub row_gutters: Vec<f32>,
+    pub column_gutters: Vec<f32>,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
@@ -70,7 +73,212 @@ pub struct TableCell {
     pub row: u16,
     /// Index of the column the cell originates in
     pub column: u16,
+    pub row_span: u16,
+    pub column_span: u16,
+    pub collapsed: [CollapsedSide; 4],
     style: taffy::Style<Atom>,
+}
+
+pub type CollapsedSide = Option<(f32, AbsoluteColor)>;
+
+#[derive(Clone, Copy)]
+enum Side {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+type Candidate = (f32, BorderStyle, AbsoluteColor);
+
+/// Returns the given side of `node_id`'s border as a candidate, or `None` if the node has no styles. A border
+/// whose style is `none` or `hidden` has zero width.
+fn border_side(doc: &BaseDocument, node_id: NodeId, side: Side) -> Option<Candidate> {
+    let style = doc.nodes[node_id].primary_styles()?;
+    let border = style.get_border();
+    let (width, border_style, color) = match side {
+        Side::Top => (border.border_top_width.0, border.border_top_style, &border.border_top_color),
+        Side::Right => (border.border_right_width.0, border.border_right_style, &border.border_right_color),
+        Side::Bottom => (border.border_bottom_width.0, border.border_bottom_style, &border.border_bottom_color),
+        Side::Left => (border.border_left_width.0, border.border_left_style, &border.border_left_color),
+    };
+    Some((
+        side_width(width, border_style),
+        border_style,
+        color.resolve_to_absolute(&style.clone_color()),
+    ))
+}
+
+/// Resolves one collapsed border segment from its candidates, listed by precedence (cells, then rows, then row
+/// groups, then the table): any `hidden` candidate suppresses the border; otherwise the widest candidate whose
+/// style is not `none` wins, the earliest one between equal widths. Returns `None` when no border is drawn.
+fn resolve_side(candidates: &[Candidate]) -> CollapsedSide {
+    if candidates.iter().any(|c| c.1 == BorderStyle::Hidden) {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|c| c.1 != BorderStyle::None && c.0 > 0.0)
+        .fold(None, |best: Option<&Candidate>, c| match best {
+            Some(b) if b.0 >= c.0 => Some(b),
+            _ => Some(c),
+        })
+        .map(|c| (c.0, c.2))
+}
+
+/// Resolves the collapsed borders of every cell of the table `table_id` (CSS 2.1 §17.6.2.1, without column and
+/// column group borders): fills each cell's `collapsed` sides, clamps each `row_span` to the rows of the table, and
+/// returns the width of every horizontal and vertical border track, each the widest resolved segment on that grid
+/// line. A row's left and right borders and a row group's borders take part only where they lie on the table's
+/// edge or between row groups; the table's border takes part only on its outer edges.
+fn resolve_collapsed_borders(
+    doc: &BaseDocument,
+    table_id: NodeId,
+    cells: &mut [TableCell],
+    rows: &[TableRow],
+    num_columns: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let num_rows = rows.len();
+    let mut row_gutters = vec![0.0f32; num_rows + 1];
+    let mut column_gutters = vec![0.0f32; num_columns + 1];
+    let mut grid = vec![usize::MAX; num_rows * num_columns];
+    for (index, cell) in cells.iter_mut().enumerate() {
+        cell.row_span = cell.row_span.min(num_rows.saturating_sub(cell.row as usize) as u16);
+        for r in cell.row as usize..(cell.row + cell.row_span) as usize {
+            for c in cell.column as usize..((cell.column + cell.column_span) as usize).min(num_columns) {
+                grid[r * num_columns + c] = index;
+            }
+        }
+    }
+    let group_of = |r: usize| rows.get(r).and_then(|row| row.group);
+    let push = |list: &mut Vec<Candidate>, node: Option<NodeId>, side: Side| {
+        if let Some(candidate) = node.and_then(|id| border_side(doc, id, side)) {
+            list.push(candidate);
+        }
+    };
+    for index in 0..cells.len() {
+        let cell = &cells[index];
+        let (r0, r1) = (cell.row as usize, (cell.row + cell.row_span) as usize);
+        let (c0, c1) = (cell.column as usize, ((cell.column + cell.column_span) as usize).min(num_columns));
+        let neighbours = |lines: &mut dyn Iterator<Item = usize>| {
+            let mut found: Vec<NodeId> = Vec::new();
+            for slot in lines {
+                if let Some(other) = grid.get(slot).filter(|&&o| o != usize::MAX && o != index) {
+                    let id = cells[*other].node_id;
+                    if !found.contains(&id) {
+                        found.push(id);
+                    }
+                }
+            }
+            found
+        };
+
+        let mut top = Vec::new();
+        push(&mut top, Some(cell.node_id), Side::Top);
+        if r0 > 0 {
+            for id in neighbours(&mut (c0..c1).map(|c| (r0 - 1) * num_columns + c)) {
+                push(&mut top, Some(id), Side::Bottom);
+            }
+        }
+        push(&mut top, rows.get(r0).map(|row| row.node_id), Side::Top);
+        if r0 > 0 {
+            push(&mut top, rows.get(r0 - 1).map(|row| row.node_id), Side::Bottom);
+        }
+        if r0 == 0 || group_of(r0) != group_of(r0 - 1) {
+            push(&mut top, group_of(r0), Side::Top);
+            if r0 > 0 {
+                push(&mut top, group_of(r0 - 1), Side::Bottom);
+            }
+        }
+        if r0 == 0 {
+            push(&mut top, Some(table_id), Side::Top);
+        }
+
+        let mut bottom = Vec::new();
+        push(&mut bottom, Some(cell.node_id), Side::Bottom);
+        if r1 < num_rows {
+            for id in neighbours(&mut (c0..c1).map(|c| r1 * num_columns + c)) {
+                push(&mut bottom, Some(id), Side::Top);
+            }
+        }
+        if r1 > 0 {
+            push(&mut bottom, rows.get(r1 - 1).map(|row| row.node_id), Side::Bottom);
+        }
+        push(&mut bottom, rows.get(r1).map(|row| row.node_id), Side::Top);
+        if r1 == num_rows || r1 == 0 || group_of(r1) != group_of(r1 - 1) {
+            if r1 > 0 {
+                push(&mut bottom, group_of(r1 - 1), Side::Bottom);
+            }
+            push(&mut bottom, group_of(r1), Side::Top);
+        }
+        if r1 >= num_rows {
+            push(&mut bottom, Some(table_id), Side::Bottom);
+        }
+
+        let mut left = Vec::new();
+        push(&mut left, Some(cell.node_id), Side::Left);
+        if c0 > 0 {
+            for id in neighbours(&mut (r0..r1).map(|r| r * num_columns + c0 - 1)) {
+                push(&mut left, Some(id), Side::Right);
+            }
+        } else {
+            for r in r0..r1.max(r0 + 1) {
+                push(&mut left, rows.get(r).map(|row| row.node_id), Side::Left);
+            }
+            for r in r0..r1.max(r0 + 1) {
+                push(&mut left, group_of(r), Side::Left);
+            }
+            push(&mut left, Some(table_id), Side::Left);
+        }
+
+        let mut right = Vec::new();
+        push(&mut right, Some(cell.node_id), Side::Right);
+        if c1 < num_columns {
+            for id in neighbours(&mut (r0..r1).map(|r| r * num_columns + c1)) {
+                push(&mut right, Some(id), Side::Left);
+            }
+        } else {
+            for r in r0..r1.max(r0 + 1) {
+                push(&mut right, rows.get(r).map(|row| row.node_id), Side::Right);
+            }
+            for r in r0..r1.max(r0 + 1) {
+                push(&mut right, group_of(r), Side::Right);
+            }
+            push(&mut right, Some(table_id), Side::Right);
+        }
+
+        let collapsed = [
+            resolve_side(&top),
+            resolve_side(&right),
+            resolve_side(&bottom),
+            resolve_side(&left),
+        ];
+        let width = |side: CollapsedSide| side.map_or(0.0, |(w, _)| w);
+        row_gutters[r0] = row_gutters[r0].max(width(collapsed[0]));
+        row_gutters[r1.min(num_rows)] = row_gutters[r1.min(num_rows)].max(width(collapsed[2]));
+        column_gutters[c0] = column_gutters[c0].max(width(collapsed[3]));
+        column_gutters[c1] = column_gutters[c1].max(width(collapsed[1]));
+        cells[index].collapsed = collapsed;
+    }
+    (row_gutters, column_gutters)
+}
+
+/// Interleaves fixed-length border tracks with `tracks`: `gutters[0]`, `tracks[0]`, `gutters[1]`, ..., ending with
+/// the last gutter. Returns `tracks` unchanged when there are no tracks or the gutter count is not one more.
+fn interleave_gutters(
+    tracks: Vec<TrackSizingFunction>,
+    gutters: &[f32],
+) -> Vec<TrackSizingFunction> {
+    if tracks.is_empty() || gutters.len() != tracks.len() + 1 {
+        return tracks;
+    }
+    let mut out = Vec::with_capacity(tracks.len() * 2 + 1);
+    for (track, gutter) in tracks.into_iter().zip(gutters) {
+        out.push(style_helpers::length(*gutter));
+        out.push(track);
+    }
+    out.push(style_helpers::length(gutters[gutters.len() - 1]));
+    out
 }
 
 /// Tracks the current column position while walking the table's cells, so that
@@ -348,13 +556,39 @@ pub(crate) fn build_table_context(
         }
     }
 
-    style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
+    let (row_gutters, column_gutters) = match border_collapse {
+        BorderCollapse::Collapse => resolve_collapsed_borders(
+            doc,
+            table_root_node_id,
+            &mut cells,
+            &rows,
+            num_columns as usize,
+        ),
+        BorderCollapse::Separate => (Vec::new(), Vec::new()),
+    };
+    if border_collapse == BorderCollapse::Collapse {
+        for cell in cells.iter_mut() {
+            cell.style.grid_column = taffy::Line {
+                start: style_helpers::line(2 * cell.column as i16 + 2),
+                end: style_helpers::span(2 * cell.column_span - 1),
+            };
+            cell.style.grid_row = taffy::Line {
+                start: style_helpers::line(2 * cell.row as i16 + 2),
+                end: style_helpers::span((2 * cell.row_span).max(2) - 1),
+            };
+        }
+    }
+
+    style.grid_template_columns = interleave_gutters(column_sizes, &column_gutters)
+        .into_iter()
+        .map(|dim| dim.into())
+        .collect();
     // A row's `height` is a minimum: the row grows to fit the content of its cells.
     // Excess table height is distributed to unconstrained rows (via the stretching of
     // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
     // use a `max-content` (rather than `auto`) maximum when there are unconstrained rows.
     let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
-    style.grid_template_rows = rows
+    let row_tracks: Vec<TrackSizingFunction> = rows
         .iter()
         .map(|row| {
             let min = match row.height {
@@ -368,6 +602,10 @@ pub(crate) fn build_table_context(
             };
             style_helpers::minmax(min, max)
         })
+        .collect();
+    style.grid_template_rows = interleave_gutters(row_tracks, &row_gutters)
+        .into_iter()
+        .map(|dim| dim.into())
         .collect();
 
     style.gap = match border_collapse {
@@ -388,30 +626,11 @@ pub(crate) fn build_table_context(
                 height: style_helpers::length(spacing_y),
             }
         }
-        BorderCollapse::Collapse => first_cell_border
-            .as_ref()
-            .map(|border| {
-                let x = side_width(border.border_left_width.0, border.border_left_style).max(
-                    side_width(border.border_right_width.0, border.border_right_style),
-                );
-                let y = side_width(border.border_top_width.0, border.border_top_style).max(
-                    side_width(border.border_bottom_width.0, border.border_bottom_style),
-                );
-                taffy::Size {
-                    width: style_helpers::length(x),
-                    height: style_helpers::length(y),
-                }
-            })
-            .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
+        BorderCollapse::Collapse => taffy::Size::ZERO.map(style_helpers::length),
     };
 
     if border_collapse == BorderCollapse::Collapse {
-        style.border = taffy::Rect {
-            left: style.gap.width,
-            right: style.gap.width,
-            top: style.gap.height,
-            bottom: style.gap.height,
-        };
+        style.border = taffy::Rect::ZERO.map(style_helpers::length);
     }
 
     let layout_children = cells
@@ -431,6 +650,8 @@ pub(crate) fn build_table_context(
             columns,
             computed_grid_info: AtomicRefCell::new(None),
             border_collapse,
+            row_gutters,
+            column_gutters,
             border_style: first_cell_border,
             calc_values,
         },
@@ -734,6 +955,9 @@ fn collect_table_cells(
                 node_id,
                 row: row.saturating_sub(1),
                 column: col,
+                row_span: rowspan,
+                column_span: colspan.max(1),
+                collapsed: [None; 4],
                 style,
             });
 

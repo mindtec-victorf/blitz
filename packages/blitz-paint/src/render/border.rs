@@ -12,7 +12,7 @@ use style::{
 use crate::{
     color::{ToColorColor as _, contrast_ratio},
     kurbo_css::Edge,
-    render::{ElementCx, PhysicalTracks},
+    render::ElementCx,
 };
 
 /// A darker version of a colour (mirrors WebKit/Blink's `Color::Dark`): the
@@ -545,88 +545,75 @@ impl ElementCx<'_, '_> {
         scene.pop_layer();
     }
 
+    /// Paints the borders of a table in the collapsed borders model: for each cell, each resolved side is a strip
+    /// of its own width and color centred in the border track on that side of the cell. Horizontal strips span the
+    /// border tracks at both ends so that corners are filled; vertical strips run between the horizontal tracks.
+    /// Columns are taken in logical order. Does nothing for a table in the separated borders model or before
+    /// layout.
     pub(crate) fn draw_table_borders(&self, scene: &mut impl PaintScene) {
         let SpecialElementData::TableRoot(table) = &self.element.special_data else {
             return;
         };
-        // Borders are only handled at the table level when BorderCollapse::Collapse
         if table.border_collapse != BorderCollapse::Collapse {
             return;
         }
-
-        let Some(grid_info) = &mut *table.computed_grid_info.borrow_mut() else {
+        let Some(grid_info) = &*table.computed_grid_info.borrow() else {
             return;
         };
-        let Some(border_style) = table.border_style.as_deref() else {
-            return;
-        };
-
-        let outer_border_style = self.style.get_border();
-
-        let cols = PhysicalTracks::from_tracks(&grid_info.columns);
-        let rows = PhysicalTracks::from_tracks(&grid_info.rows);
-
-        // TODO: support different colors for different borders
-        let current_color = self.style.clone_color();
-        let border_color = border_style
-            .border_top_color
-            .resolve_to_absolute(&current_color)
-            .as_srgb_color();
-
-        // No need to draw transparent borders (as they won't be visible anyway)
-        if border_color == Color::TRANSPARENT {
+        let cols = &grid_info.columns.positions;
+        let rows = &grid_info.rows.positions;
+        if cols.len() != table.column_gutters.len() * 2 - 1
+            || rows.len() != table.row_gutters.len() * 2 - 1
+        {
             return;
         }
 
-        // Border widths are not adjusted for border-style in computed styles,
-        // so a border with `none`/`hidden` style must be treated as zero-width.
-        if border_style.border_top_style.none_or_hidden() {
-            return;
-        }
-
-        // The borders are laid out as the gutters between the tracks, and as the border
-        // of the table around them. Track positions are relative to the table's border box.
-        let border_width = table.style.gap.map(|gap| gap.into_raw().value() as f64);
-        let left = cols.origin() as f64 - border_width.width;
-        let right = (cols.origin() + cols.span()) as f64 + border_width.width;
-        let top = rows.origin() as f64 - border_width.height;
-        let bottom = (rows.origin() + rows.span()) as f64 + border_width.height;
-
-        let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64, color: Color| {
             let shape = Rect::new(x0, y0, x1, y1).scale_from_origin(self.scale);
             scene.fill(
                 Fill::NonZero,
                 self.transform,
-                border_color,
+                color,
                 None,
                 &shape,
                 AntiAliasing::Enabled,
             );
         };
+        let mid = |line: taffy::Line<f32>| ((line.start + line.end) / 2.0) as f64;
 
-        // Horizontal borders: the outer edges, then the gutters between adjacent row tracks.
-        // The vertical borders are drawn between them so that no corner is painted twice.
-        if outer_border_style.border_top_style != BorderStyle::Hidden {
-            fill(left, top, right, top + border_width.height);
-        }
-        if outer_border_style.border_bottom_style != BorderStyle::Hidden {
-            fill(left, bottom - border_width.height, right, bottom);
-        }
-        for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
-            fill(left, prev.end as f64, right, next.start as f64);
-        }
-
-        // Vertical borders, one segment per row
-        for row in rows.iter() {
-            let (y0, y1) = (row.start as f64, row.end as f64);
-            if outer_border_style.border_left_style != BorderStyle::Hidden {
-                fill(left, y0, left + border_width.width, y1);
-            }
-            if outer_border_style.border_right_style != BorderStyle::Hidden {
-                fill(right - border_width.width, y0, right, y1);
-            }
-            for (prev, next) in cols.iter().zip(cols.iter().skip(1)) {
-                fill(prev.end as f64, y0, next.start as f64, y1);
+        for cell in &table.cells {
+            let (r0, r1) = (2 * cell.row as usize, 2 * (cell.row + cell.row_span) as usize);
+            let (c0, c1) = (
+                2 * cell.column as usize,
+                2 * (cell.column + cell.column_span) as usize,
+            );
+            let (Some(top), Some(bottom), Some(start), Some(end)) =
+                (rows.get(r0), rows.get(r1), cols.get(c0), cols.get(c1))
+            else {
+                continue;
+            };
+            let x0 = start.start.min(end.start) as f64;
+            let x1 = start.end.max(end.end) as f64;
+            let [top_side, right_side, bottom_side, left_side] = cell.collapsed;
+            for (side, horizontal, line) in [
+                (top_side, true, *top),
+                (bottom_side, true, *bottom),
+                (left_side, false, *start),
+                (right_side, false, *end),
+            ] {
+                let Some((width, color)) = side else {
+                    continue;
+                };
+                let color = color.as_srgb_color();
+                if color == Color::TRANSPARENT {
+                    continue;
+                }
+                let (a, b) = (mid(line) - width as f64 / 2.0, mid(line) + width as f64 / 2.0);
+                if horizontal {
+                    fill(x0, a, x1, b, color);
+                } else {
+                    fill(a, top.end as f64, b, bottom.start as f64, color);
+                }
             }
         }
     }

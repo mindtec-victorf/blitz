@@ -327,24 +327,22 @@ impl ElementCx<'_, '_> {
             ))
         };
 
-        // In the collapsed borders model the borders are laid out as gutters between the
-        // cells, but a cell's border box (and so its background) extends to the middle of
-        // the borders around it. The gutter is split on a whole pixel so that the
-        // backgrounds of adjacent cells tile exactly.
         let collapsed = table.border_collapse == BorderCollapse::Collapse;
-        let (gutter, bounds) = if collapsed {
-            let gap = table.style.gap.map(|gap| gap.into_raw().value() as f64);
-            let bounds = table
+        let bounds = if collapsed {
+            table
                 .cells
                 .iter()
                 .filter_map(|cell| cell_rect(cell.node_id))
-                .reduce(|a, b| a.union(b));
-            (Size::new(gap.width, gap.height), bounds)
+                .reduce(|a, b| a.union(b))
         } else {
-            (Size::ZERO, None)
+            None
         };
-        let before = Size::new((gutter.width / 2.0).ceil(), (gutter.height / 2.0).ceil());
-        let after = gutter - before;
+        let before = |gutters: &[f32], index: usize| {
+            gutters.get(index).map_or(0.0, |g| (*g as f64 / 2.0).ceil())
+        };
+        let after = |gutters: &[f32], index: usize| {
+            gutters.get(index).map_or(0.0, |g| *g as f64 - (*g as f64 / 2.0).ceil())
+        };
 
         for cell in &table.cells {
             let no_colors = [None, None];
@@ -360,11 +358,15 @@ impl ElementCx<'_, '_> {
                 continue;
             };
             if let Some(bounds) = bounds {
+                let (row_end, column_end) = (
+                    (cell.row + cell.row_span) as usize,
+                    (cell.column + cell.column_span) as usize,
+                );
                 rect = Rect::new(
-                    rect.x0 - before.width,
-                    rect.y0 - before.height,
-                    rect.x1 + after.width,
-                    rect.y1 + after.height,
+                    rect.x0 - before(&table.column_gutters, cell.column as usize),
+                    rect.y0 - before(&table.row_gutters, cell.row as usize),
+                    rect.x1 + after(&table.column_gutters, column_end),
+                    rect.y1 + after(&table.row_gutters, row_end),
                 )
                 .intersect(bounds);
             }
@@ -539,7 +541,10 @@ impl ElementCx<'_, '_> {
             layer,
             origin_rect.width() / self.scale,
             origin_rect.height() / self.scale,
-            BackgroundSizeComputeMode::Size(image_width as f32, image_height as f32),
+            BackgroundSizeComputeMode::Size(
+                image_data.natural_width as f32,
+                image_data.natural_height as f32,
+            ),
         );
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();
