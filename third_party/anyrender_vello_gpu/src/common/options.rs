@@ -32,7 +32,7 @@ impl Default for VelloGpuRendererOptions {
             render_settings: RenderSettings::default(),
             base_color: Color::WHITE,
             composite_alpha_mode: anyrender::CompositeAlphaMode::Auto,
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: 2,
             glyph_caching: false,
         }
     }
