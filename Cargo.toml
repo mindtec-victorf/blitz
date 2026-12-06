@@ -276,6 +276,7 @@ blitz-paint = { workspace = true }
 blitz-shell = { workspace = true }
 blitz-net = { workspace = true }
 blitz-vibey-script = { workspace = true }
+keyboard-types = { workspace = true }
 blitz = { workspace = true, features = ["net"] }
 dioxus-native = { workspace = true, features = [
     "vello-gpu",
@@ -288,6 +289,10 @@ dioxus-native = { workspace = true, features = [
 ] }
 euclid = { workspace = true }
 url = { workspace = true }
+serde_json = { workspace = true }
+style = { workspace = true }
+style_traits = { workspace = true }
+parley = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 image = { workspace = true }
@@ -302,6 +307,7 @@ vello_cpu = "0.4"
 vello_gpu = "0.4"
 wgpu = { workspace = true }
 wgpu_context = { workspace = true }
+winit = { workspace = true }
 
 # [patch.crates-io]
 # anyrender = { path = "../anyrender/crates/anyrender" }
@@ -333,3 +339,7 @@ wgpu_context = { workspace = true }
 # [patch."https://github.com/linebender/parley"]
 # parley = { path = "../parley/parley" }
 # fontique = { path = "../parley/fontique" }
+
+[patch.crates-io]
+parley_engine = { path = "third_party/parley_engine" }
+taffy = { path = "third_party/taffy" }
