@@ -901,6 +901,17 @@ fn collect_complex_layout_children(
 }
 
 fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multiline: bool) {
+    let placeholder = doc.nodes[input_element_id]
+        .attr(local_name!("placeholder"))
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .and_then(|text| {
+            let style = doc.lazy_pseudo_style(
+                input_element_id,
+                &style::selector_parser::PseudoElement::Placeholder,
+            )?;
+            Some((text, style))
+        });
     let node = &mut doc.nodes[input_element_id];
     let parley_style = node
         .primary_styles()
@@ -940,10 +951,39 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
         unreachable!();
     };
 
+    text_input_data.placeholder = placeholder.map(|(text, style)| {
+        let mut editor = Box::new(parley::PlainEditor::new(16.0));
+        style_text_editor(
+            &mut editor,
+            stylo_to_parley::style(input_element_id, &style),
+            alignment,
+            base_direction,
+        );
+        editor.set_text(&text);
+        crate::node::TextInputPlaceholder { editor, style }
+    });
     text_input_data.set_scale(doc.viewport.scale());
     text_input_data.set_wrap_width(None);
-    let editor = &mut text_input_data.editor;
+    style_text_editor(
+        &mut text_input_data.editor,
+        parley_style,
+        alignment,
+        base_direction,
+    );
 
+    if !is_multiline {
+        text_input_data.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+    }
+}
+
+/// Gives `editor` the font, line, wrapping, brush, `alignment` and `base_direction` of the text style
+/// `parley_style`, replacing the styles it had.
+fn style_text_editor(
+    editor: &mut parley::PlainEditor<crate::text::parley::TextBrush>,
+    parley_style: parley::TextStyle<'static, 'static, crate::text::parley::TextBrush>,
+    alignment: parley::layout::Alignment,
+    base_direction: parley::BaseDirection,
+) {
     let styles = editor.edit_styles();
     styles.retain(|_| false);
     styles.insert(StyleProperty::FontFamily(parley_style.font_family));
@@ -965,12 +1005,6 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     styles.insert(StyleProperty::Brush(parley_style.brush));
     editor.set_alignment(alignment);
     editor.set_base_direction(base_direction);
-
-    // A single-line input never wraps, so its text is laid out now. A textarea's is laid out once
-    // layout knows its width.
-    if !is_multiline {
-        editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
-    }
 }
 
 fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {

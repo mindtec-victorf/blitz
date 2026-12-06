@@ -520,7 +520,7 @@ impl BaseDocument {
                 // A textarea's text is laid out again once layout knows its width.
                 if !input.is_multiline {
                     let mut font_ctx = font_ctx.lock().unwrap();
-                    input.editor.refresh_layout(&mut font_ctx, layout_ctx);
+                    input.refresh_layout(&mut font_ctx, layout_ctx);
                 }
                 node.insert_damage(ONLY_RELAYOUT);
             }

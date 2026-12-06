@@ -74,6 +74,20 @@ fn tag_intrinsic_sizes(
     (IntrinsicSizes::default(), DEFAULT_OBJECT_SIZE)
 }
 
+/// The first baseline of the single-line text input `node` whose border box is `height` tall, measured from the top of
+/// that box: the baseline of its text line, with the line centered in the content box as it is painted. Padding and
+/// border percentages resolve against `parent_width`. `None` when the input has no laid-out editor.
+fn single_line_input_baseline(node: &Node, height: f32, parent_width: Option<f32>) -> Option<f32> {
+    let input = node.element_data()?.text_input_data()?;
+    let layout = input.editor.try_layout()?;
+    let line_baseline = layout.lines().next()?.metrics().baseline / layout.scale();
+    let style = node.layout_style();
+    let padding = style.padding().resolve_or_zero(parent_width, resolve_calc_value);
+    let border = style.border().resolve_or_zero(parent_width, resolve_calc_value);
+    let content_height = (height - padding.vertical_axis_sum() - border.vertical_axis_sum()).max(0.0);
+    Some(padding.top + border.top + input.vertical_centering_offset(content_height) + line_baseline)
+}
+
 pub(crate) fn resolve_calc_value(calc: CalcHandle, parent_size: f32) -> f32 {
     let calc = unsafe { &*(calc.ptr() as *const CalcLengthPercentage) };
     let result = calc.resolve(CSSPixelLength::new(parent_size));
@@ -360,7 +374,7 @@ impl LayoutPassState<'_> {
                             .and_then(|el| el.text_input_data_mut())
                         {
                             input.set_wrap_width(Some(content_width));
-                            input.editor.refresh_layout(
+                            input.refresh_layout(
                                 &mut doc.font_ctx.lock().unwrap(),
                                 &mut doc.layout_ctx,
                             );
@@ -399,7 +413,7 @@ impl LayoutPassState<'_> {
                             );
                         }
                         None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
-                            return compute_leaf_layout(
+                            let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
                                 resolve_calc_value,
@@ -412,6 +426,10 @@ impl LayoutPassState<'_> {
                                     height: resolved_line_height.unwrap_or(16.0),
                                 },
                             );
+                            output.baselines = taffy::Baselines::from_first(
+                                single_line_input_baseline(node, output.size.height, inputs.parent_size.width),
+                            );
+                            return output;
                         }
                         _ => {}
                     }
@@ -437,7 +455,7 @@ impl LayoutPassState<'_> {
                     let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
                         SpecialElementData::Image(image_data) => match &**image_data {
                             ImageData::Raster(image) => {
-                                let (width, height) = (image.width as f32, image.height as f32);
+                                let (width, height) = (image.natural_width as f32, image.natural_height as f32);
                                 (
                                     IntrinsicSizes {
                                         width: Some(width),

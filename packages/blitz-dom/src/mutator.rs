@@ -1544,6 +1544,13 @@ impl<'doc> DocumentMutator<'doc> {
             self.append_children(target_id, &[id]);
             return;
         }
+        if let ("input", Some("date")) = (tagname, type_attr) {
+            let text = date_input_text(value);
+            let id = self.create_text_node(&text);
+            let icon_id = self.create_element(qual_name!("span", html), vec![]);
+            self.append_children(target_id, &[id, icon_id]);
+            return;
+        }
         #[cfg(feature = "file-input")]
         if let ("input", Some("file")) = (tagname, type_attr) {
             let button_id = self.create_element(
@@ -1566,6 +1573,23 @@ impl<'doc> DocumentMutator<'doc> {
             self.append_children(label_id, &[text_id]);
             self.append_children(button_id, &[button_text_id]);
         }
+    }
+}
+
+/// The text a `type="date"` input shows for its `value` attribute: `dd/mm/yyyy` when `value` is a `yyyy-mm-dd` date,
+/// and the `dd/mm/aaaa` pattern when it is missing or not a date, as Chrome shows them in the pt-BR locale.
+fn date_input_text(value: Option<&str>) -> String {
+    let parts: Vec<&str> = value.unwrap_or("").split('-').collect();
+    match parts.as_slice() {
+        [y, m, d]
+            if y.len() >= 4
+                && m.len() == 2
+                && d.len() == 2
+                && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            format!("{d}/{m}/{y}")
+        }
+        _ => "dd/mm/aaaa".to_string(),
     }
 }
 

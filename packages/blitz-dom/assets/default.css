@@ -64,6 +64,10 @@ input {
     display: inline-block;
 }
 
+::placeholder {
+    color: #757575;
+}
+
 /* https://html.spec.whatwg.org/#hidden-elements */
 input[type="hidden" i] {
     display: none !important;
@@ -124,6 +128,13 @@ select {
     letter-spacing: initial;
     word-spacing: initial;
     line-height: initial;
+    display: inline-block;
+    box-sizing: border-box;
+    white-space: pre;
+    font-size: 13.333px;
+    color: black;
+    background-color: white;
+    border: 1px solid #767676;
 }
 
 input:focus,
@@ -155,6 +166,21 @@ input[type="button"] {
     overflow: clip !important;
 }
 
+input[type="date" i] {
+    display: inline-flex;
+    font-family: monospace;
+    align-items: center;
+    overflow: hidden;
+}
+
+input[type="date" i] > span {
+    flex: none;
+    width: 11px;
+    height: 12px;
+    margin-left: 19px;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='12' viewBox='0 0 11 12'%3E%3Cpath d='M2 0h1v2H2zM8 0h1v2H8zM0 1.5h11V4H0z'/%3E%3Crect x='.5' y='1.5' width='10' height='10' fill='none' stroke='%23000' stroke-opacity='.5'/%3E%3C/svg%3E") no-repeat;
+}
+
 input[type="file"] {
     border: none;
     padding: 0;
@@ -182,6 +208,15 @@ legend {
 
 option {
     display: none;
+}
+
+select:not([multiple]) > option[selected],
+select:not([multiple]) > optgroup > option[selected] {
+    display: block;
+}
+
+select:not([multiple]):not(:has(option[selected])) option:first-of-type {
+    display: block;
 }
 
 source {

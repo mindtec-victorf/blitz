@@ -6,6 +6,8 @@ use keyboard_types::{Key, Modifiers, NamedKey};
 use parley::{FontContext, LayoutContext};
 
 use crate::text::parley::TextBrush;
+use style::properties::ComputedValues;
+use style::servo_arc::Arc as ServoArc;
 use crate::util::ACTION_MOD;
 
 // TODO: support keypress events
@@ -14,6 +16,13 @@ pub enum GeneratedTextInputEvent {
     Select,
     PreEditChange,
     Submit,
+}
+
+/// What an empty text input shows in place of its text: its `placeholder` text in `editor`, laid out like the
+/// input's own text but in `style`, the computed style of the input's `::placeholder`.
+pub struct TextInputPlaceholder {
+    pub editor: Box<parley::PlainEditor<TextBrush>>,
+    pub style: ServoArc<ComputedValues>,
 }
 
 pub struct TextInputData {
@@ -32,6 +41,7 @@ pub struct TextInputData {
     /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
     /// position while box edges stay snapped. Set by the `writing-mode` layout pass; zero otherwise.
     pub content_box_subpixel_offset: taffy::Point<f32>,
+    pub placeholder: Option<TextInputPlaceholder>,
 }
 
 // FIXME: Implement Clone for PlainEditor
@@ -50,21 +60,45 @@ impl TextInputData {
             is_multiline,
             scroll_offset: 0.0,
             content_box_subpixel_offset: taffy::Point::ZERO,
+            placeholder: None,
         }
     }
 
     pub(crate) fn set_scale(&mut self, scale: f32) {
-        self.editor.set_scale(scale);
-        if let Some(width) = self.wrap_width {
-            self.editor.set_width(Some(width * scale));
+        for editor in self.editors_mut() {
+            editor.set_scale(scale);
+        }
+        let width = self.wrap_width;
+        if let Some(width) = width {
+            for editor in self.editors_mut() {
+                editor.set_width(Some(width * scale));
+            }
+        }
+    }
+
+    /// Returns the input's text editor followed by its placeholder's, when it has a placeholder.
+    fn editors_mut(&mut self) -> impl Iterator<Item = &mut parley::PlainEditor<TextBrush>> {
+        std::iter::once(&mut *self.editor).chain(self.placeholder.as_mut().map(|p| &mut *p.editor))
+    }
+
+    /// Lays out the input's text, and its placeholder when it has one, with `font_ctx` and `layout_ctx`.
+    pub(crate) fn refresh_layout(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+    ) {
+        for editor in self.editors_mut() {
+            editor.refresh_layout(font_ctx, layout_ctx);
         }
     }
 
     /// Sets the editor's wrap width in CSS pixels.
     pub(crate) fn set_wrap_width(&mut self, width: Option<f32>) {
         self.wrap_width = width;
-        self.editor
-            .set_width(width.map(|width| width * self.editor.get_scale()));
+        let scale = self.editor.get_scale();
+        for editor in self.editors_mut() {
+            editor.set_width(width.map(|width| width * scale));
+        }
     }
 
     /// Returns the CSS-pixel offset that centers a single line in the content box.

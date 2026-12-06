@@ -514,6 +514,7 @@ impl LayoutPassState<'_> {
             // Atomic inlines (e.g. inline-block) establish independent formatting
             // contexts: their margins never collapse with their children's margins.
             vertical_margins_are_collapsible: taffy::Line::FALSE,
+            run_mode: RunMode::PerformLayout,
             ..inputs
         };
 
