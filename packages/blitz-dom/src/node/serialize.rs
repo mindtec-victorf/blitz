@@ -168,6 +168,47 @@ impl Node {
         output
     }
 
+    /// The computed SVG paint of this element as CSS declarations for usvg, which does not run
+    /// the document's style sheets: `fill` and `stroke` (`none` or a colour with `currentColor`
+    /// resolved; paint servers and context paints are left to the element's attributes),
+    /// `fill-opacity`, `stroke-opacity`, `stroke-width` and, except on the outermost `<svg>`
+    /// (`root`), whose opacity is painted with its box, `opacity`. `None` when the element has
+    /// no computed style.
+    #[cfg(feature = "svg")]
+    fn svg_computed_paint(&self, root: bool) -> Option<String> {
+        use std::fmt::Write;
+        use style::values::generics::svg::{SVGLength, SVGOpacity, SVGPaintKind};
+        use style_traits::ToCss;
+        let styles = self.primary_styles()?;
+        let svg = styles.get_inherited_svg();
+        let color = styles.clone_color();
+        let paint = |p: &style::values::computed::SVGPaint| match &p.kind {
+            SVGPaintKind::None => Some("none".to_string()),
+            SVGPaintKind::Color(c) => Some(c.resolve_to_absolute(&color).to_css_string()),
+            _ => None,
+        };
+        let mut out = String::new();
+        if let Some(v) = paint(&svg.fill) {
+            let _ = write!(out, "fill:{v};");
+        }
+        if let Some(v) = paint(&svg.stroke) {
+            let _ = write!(out, "stroke:{v};");
+        }
+        if let SVGOpacity::Opacity(o) = &svg.fill_opacity {
+            let _ = write!(out, "fill-opacity:{};", o.to_css_string());
+        }
+        if let SVGOpacity::Opacity(o) = &svg.stroke_opacity {
+            let _ = write!(out, "stroke-opacity:{};", o.to_css_string());
+        }
+        if let SVGLength::LengthPercentage(w) = &svg.stroke_width {
+            let _ = write!(out, "stroke-width:{};", w.to_css_string());
+        }
+        if !root {
+            let _ = write!(out, "opacity:{};", styles.get_effects().opacity);
+        }
+        Some(out)
+    }
+
     fn write_outer_html_in_style(&self, writer: &mut String, opts: SerializeOpts, nesting: usize) {
         const INDENT: &str = "  ";
         let style = opts.style;
@@ -242,6 +283,13 @@ impl Node {
                     }
                 }
 
+                #[cfg(feature = "svg")]
+                let paint = (opts.resolve_current_color && data.name.ns == ns!(svg))
+                    .then(|| self.svg_computed_paint(nesting == 0))
+                    .flatten();
+                #[cfg(not(feature = "svg"))]
+                let paint: Option<String> = None;
+
                 let mut declared_prefixes = Vec::new();
                 for attr in data.attrs() {
                     if opts.skip_root_transform
@@ -280,13 +328,31 @@ impl Node {
                         }
                         writer.push_str("background-color:initial!important");
                     }
+                    if let Some(paint) = &paint
+                        && attr.name.ns == ns!()
+                        && attr.name.local == local_name!("style")
+                    {
+                        writer.push(';');
+                        encode_quoted_attribute_to_string(paint, writer);
+                    }
                     writer.push('"');
                 }
-                if opts.skip_root_background
-                    && nesting == 0
-                    && data.attr(local_name!("style")).is_none()
-                {
-                    writer.push_str(" style=\"background-color:initial!important\"");
+                if data.attr(local_name!("style")).is_none() {
+                    let mut style_attr = String::new();
+                    if opts.skip_root_background && nesting == 0 {
+                        style_attr.push_str("background-color:initial!important");
+                    }
+                    if let Some(paint) = &paint {
+                        if !style_attr.is_empty() {
+                            style_attr.push(';');
+                        }
+                        style_attr.push_str(paint);
+                    }
+                    if !style_attr.is_empty() {
+                        writer.push_str(" style=\"");
+                        encode_quoted_attribute_to_string(&style_attr, writer);
+                        writer.push('"');
+                    }
                 }
                 if !has_children {
                     writer.push_str(" /");
