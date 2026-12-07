@@ -413,11 +413,21 @@ pub fn live_piece(rect: Rect, cam: (f64, f64, f64), w: f64, h: f64) -> Option<(f
     Some((scale, (x0 as u32, y0 as u32, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)))
 }
 
+/// Records the paint of `doc`, a page of `size` (width, height) CSS px, over white, keeping only the elements that meet
+/// `within`, a rectangle in CSS px of the page.
+pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> Scene {
+    let mut scene = Scene::new();
+    let area = within.intersect(Rect::new(0.0, 0.0, size.0, size.1));
+    scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &area, anyrender::AntiAliasing::Enabled);
+    blitz_paint::paint_scene_within(&mut scene, doc.as_mut(), 1.0, size.0 as u32, size.1 as u32, within);
+    scene
+}
+
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
 /// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`; then, until stopped, at most once every
 /// `LIVE_FRAME`, while [`live_piece`] finds part of it in sight for the camera and view in `view`, resolves its style
-/// and layout at the seconds elapsed since it opened, records its paint with [`paint`], stores it as the latest frame and
-/// calls `wake`. While no part is in sight it only waits.
+/// and layout at the seconds elapsed since it opened, records with [`paint_within`] the part in sight grown by a quarter
+/// of the view's size on each side, stores it as the latest frame and calls `wake`. While no part is in sight it only waits.
 pub fn spawn_live(
     url: Url,
     rect: Rect,
@@ -435,9 +445,11 @@ pub fn spawn_live(
         while !stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             let View { cam, w, h, .. } = *view.lock().unwrap();
-            if live_piece(rect, cam, w, h).is_some() {
+            if let Some((scale, (x, y, pw, ph))) = live_piece(rect, cam, w, h) {
+                let (mx, my) = (w / cam.0 / 4.0, h / cam.0 / 4.0);
+                let seen = Rect::new(x as f64 / scale, y as f64 / scale, (x + pw) as f64 / scale, (y + ph) as f64 / scale).inflate(mx, my);
                 doc.as_mut().resolve(start.elapsed().as_secs_f64());
-                *slot.lock().unwrap() = Some(Arc::new(paint(&mut doc, size)));
+                *slot.lock().unwrap() = Some(Arc::new(paint_within(&mut doc, size, seen)));
                 wake();
             }
             std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));

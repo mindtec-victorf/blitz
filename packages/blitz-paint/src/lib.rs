@@ -106,6 +106,25 @@ pub fn paint_scene(
     // );
 }
 
+/// Paint a [`blitz_dom::BaseDocument`] as [`paint_scene`] does with no offset, but only the elements that meet `cull`, a
+/// rectangle in pixels of the painted page; the rest of the page is left out of `scene`.
+pub fn paint_scene_within(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    cull: kurbo::Rect,
+) {
+    #[allow(unused_mut)]
+    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
+    #[cfg(feature = "custom-widget")]
+    build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
+    let mut generator = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &custom_widget_scenes);
+    generator.cull = Some(cull);
+    generator.paint_scene(scene);
+}
+
 #[cfg(feature = "custom-widget")]
 fn build_custom_widget_scenes(
     custom_widget_scenes: &mut CustomWidgetSceneMap,

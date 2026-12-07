@@ -85,6 +85,8 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
     pub(crate) only: Option<(NodeId, PaintPart)>,
     pub(crate) capture: Option<&'a RefCell<crate::retained::Capture>>,
+    /// The rectangle, in screen pixels, outside which elements are culled; the whole viewport when `None`
+    pub(crate) cull: Option<Rect>,
 }
 
 /// One part of what an element paints on its own, without its descendants.
@@ -151,6 +153,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             custom_widget_scenes,
             only: None,
             capture: None,
+            cull: None,
         }
     }
 
@@ -244,7 +247,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // The root clip rectangle is the viewport (in screen coordinates, with the
         // initial offset already subtracted). Elements outside of this are culled, and
         // scrollports narrow this rectangle further for their descendants.
-        let viewport_clip_rect = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+        let viewport_clip_rect = self.cull.unwrap_or(Rect::new(0.0, 0.0, self.width as f64, self.height as f64));
 
         self.render_element(
             scene,
