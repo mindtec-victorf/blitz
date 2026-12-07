@@ -4,7 +4,9 @@ use peniko::kurbo::{Affine, Rect};
 use peniko::{ImageBrush, ImageData};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SETTLE: Duration = Duration::from_millis(200);
 use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +84,7 @@ pub fn baked(url: &Url, size: (f64, f64)) -> Option<Baked> {
 
 /// Starts a thread that plays the page at `url` shown in box `rect` as Chrome draws it: until stopped, while
 /// [`live_piece`] finds part of it in sight for the camera and view in `view`, it asks the server's `/api/cast` for the
-/// next frame of that part at the scale [`live_piece`] gives (the server waits up to a quarter second for one), stores
+/// next frame of that part at the scale [`live_piece`] gives once that part and scale have held for `SETTLE` (the server waits up to a quarter second for a frame), keeping the last frame meanwhile, stores
 /// each frame it gets as the latest and calls `wake`; with nothing in sight it checks again every 16 ms, and after a
 /// failed request it waits 250 ms. Must be given the Tokio runtime `handle` to run requests on.
 pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn() + Send + Sync>, handle: tokio::runtime::Handle) -> Live {
@@ -93,6 +95,7 @@ pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn
         let (origin, src) = split(&url);
         let mut seq = 0u64;
         let mut last = None;
+        let mut moved = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let View { cam, w, h, .. } = *view.lock().unwrap();
             let Some((scale, piece)) = live_piece(rect, cam, w, h) else {
@@ -102,6 +105,11 @@ pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn
             if last != Some((scale.to_bits(), piece)) {
                 seq = 0;
                 last = Some((scale.to_bits(), piece));
+                moved = Instant::now();
+            }
+            if moved.elapsed() < SETTLE {
+                std::thread::sleep(Duration::from_millis(16));
+                continue;
             }
             let (x, y, pw, ph) = piece;
             let q = format!(
