@@ -18,5 +18,11 @@ blitz-paint = { workspace = true }
 blitz-traits = { workspace = true }
 peniko = { workspace = true }
 reqwest = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg"] }
 tokio = { workspace = true, features = ["rt"] }
 url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+blitz-dom = { workspace = true, features = ["svg", "woff", "system-fonts"] }
+blitz-html = { workspace = true }

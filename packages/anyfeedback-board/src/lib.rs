@@ -14,8 +14,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
+pub use chrome::{Renderer, renderer, set_renderer};
 pub use {anyrender, blitz_dom, peniko, url};
 
+pub mod chrome;
+pub mod damage;
 pub mod dither;
 
 pub const LOD: f64 = 0.5;
@@ -37,6 +40,7 @@ pub const LIVE_ZOOM: f64 = LOD;
 pub const LIVE_MAX: usize = 4;
 pub const LIVE_FRAME: Duration = Duration::from_millis(16);
 const LIVE_LOAD: Duration = Duration::from_secs(5);
+const REPAINT_SHARE: f64 = 0.6;
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
 /// current Tokio runtime. An unreadable page, or one answered with an error status, comes back empty after its URL and
@@ -199,7 +203,7 @@ pub fn bake_piece(scene: &Scene, scale: f64, piece: (u32, u32, u32, u32)) -> Ima
 }
 
 /// A `w` x `h` premultiplied RGBA image of the pixels `buf`.
-fn rgba(buf: Vec<u8>, w: u32, h: u32) -> ImageData {
+pub(crate) fn rgba(buf: Vec<u8>, w: u32, h: u32) -> ImageData {
     ImageData {
         data: Blob::from(buf),
         format: ImageFormat::Rgba8,
@@ -365,14 +369,18 @@ pub fn quarter_pieces(
         .collect()
 }
 
-/// Settles `doc`, a page of `size` (width, height) CSS px, with [`settle`], records its paint with [`paint`] and
-/// rasterizes its `TINY` texture and its `QUARTER` pieces, returning the display list as `scene`, the `TINY` texture as
-/// `tiny`, its [`pieces`] as `bands`, the [`quarter_pieces`] as `quarter`, the page's [`blank_strips`] as `blank` and, as
-/// `animated`, whether the page still runs animations or transitions once settled.
+/// Settles `doc`, a page of `size` (width, height) CSS px, with [`settle`], records its paint with [`paint`] and returns
+/// it as [`baked_scene`] does, `animated` telling whether the page still runs animations or transitions once settled.
 pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     settle(doc);
     let animated = doc.is_animating();
-    let scene = paint(doc, size);
+    baked_scene(paint(doc, size), size, animated)
+}
+
+/// The page of `size` (width, height) CSS px whose display list is `scene`, with its `TINY` texture and its `QUARTER`
+/// pieces rasterized: the display list as `scene`, the `TINY` texture as `tiny`, its [`pieces`] as `bands`, the
+/// [`quarter_pieces`] as `quarter`, the page's [`blank_strips`] as `blank` and `animated` as given.
+pub fn baked_scene(scene: Scene, size: (f64, f64), animated: bool) -> Baked {
     let tiny = bake_one(&scene, size, TINY);
     let blank = blank_strips(&scene, size);
     Baked {
@@ -434,9 +442,11 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
 /// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`; then, until stopped, at most once every
 /// `LIVE_FRAME`, while [`live_piece`] finds part of it in sight for the camera and view in `view`, resolves its style
-/// and layout at the seconds elapsed since it opened, records with [`paint_within`] only the part in sight, rasterizes it
-/// on the CPU at the scale [`live_piece`] gives, stores it as the latest frame and calls `wake`. While no part is in sight
-/// it only waits.
+/// and layout at the seconds elapsed since it opened and records with [`paint_within`] only the part in sight. When the
+/// piece and scale [`live_piece`] gives are those of the previous frame and [`damage::changed_area`] finds the changes
+/// cover less than `REPAINT_SHARE` of it, only those areas are rasterized again over the previous frame
+/// ([`damage::repaint`]), and a frame with no change is not stored at all; otherwise the whole piece is rasterized on the
+/// CPU. Each new frame is stored as the latest and `wake` is called. While no part is in sight it only waits.
 pub fn spawn_live(
     url: Url,
     rect: Rect,
@@ -451,6 +461,7 @@ pub fn spawn_live(
         let _guard = handle.enter();
         let (mut doc, _) = open(&url, size, LIVE_LOAD);
         let start = Instant::now();
+        let mut last: Option<(Scene, (u32, u32, u32, u32), f64, Vec<u8>)> = None;
         while !stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             let View { cam, w, h, .. } = *view.lock().unwrap();
@@ -458,7 +469,29 @@ pub fn spawn_live(
                 let (x, y, pw, ph) = piece;
                 let seen = Rect::new(x as f64 / scale, y as f64 / scale, (x + pw) as f64 / scale, (y + ph) as f64 / scale);
                 doc.as_mut().resolve(start.elapsed().as_secs_f64());
-                let image = bake_piece(&paint_within(&mut doc, size, seen), scale, piece);
+                let scene = paint_within(&mut doc, size, seen);
+                let areas = last
+                    .as_ref()
+                    .filter(|(_, p, s, _)| *p == piece && *s == scale)
+                    .and_then(|(old, ..)| damage::changed_area(old, &scene));
+                let full = (pw as f64) * (ph as f64);
+                let small = areas.as_ref().is_some_and(|a| {
+                    a.iter().map(|r| r.intersect(seen).area() * scale * scale).sum::<f64>() < full * REPAINT_SHARE
+                });
+                let pixels = match (areas, last.take()) {
+                    (Some(a), Some((_, _, _, mut pixels))) if small => {
+                        if a.is_empty() {
+                            last = Some((scene, piece, scale, pixels));
+                            std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));
+                            continue;
+                        }
+                        damage::repaint(&mut pixels, pw, ph, &scene, scale, (x, y), &a);
+                        pixels
+                    }
+                    _ => bake_piece(&scene, scale, piece).data.data().to_vec(),
+                };
+                let image = rgba(pixels.clone(), pw, ph);
+                last = Some((scene, piece, scale, pixels));
                 *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (x, y) }));
                 wake();
             }
@@ -835,6 +868,13 @@ pub fn spawn_loaders(
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                if let Some(page) = chrome::baked(&urls[k], size(k)) {
+                    if out.send((k, page)).is_err() {
+                        break;
+                    }
+                    wake();
+                    continue;
+                }
                 let (mut doc, net) = open(&urls[k], size(k), FIRST_WAIT);
                 if out.send((k, baked(&mut doc, size(k)))).is_err() {
                     break;
@@ -1040,8 +1080,8 @@ impl Engine {
         let size = (rect.width(), rect.height());
         std::thread::spawn(move || {
             let _guard = handle.enter();
-            let (mut doc, _) = open(&url, size, LATE_WAIT);
-            if out.send((k, baked(&mut doc, size))).is_ok() {
+            let page = chrome::baked(&url, size).unwrap_or_else(|| baked(&mut open(&url, size, LATE_WAIT).0, size));
+            if out.send((k, page)).is_ok() {
                 wake();
             }
         });
@@ -1122,8 +1162,8 @@ impl Engine {
             if !self.live.contains_key(&k)
                 && let Some(url) = self.urls.get(k)
             {
-                let size = (self.rects[k].width(), self.rects[k].height());
-                let live = spawn_live(url.clone(), self.rects[k], self.view.clone(), self.wake.clone(), self.handle.clone());
+                let play = if chrome::renderer() == chrome::Renderer::Chrome { chrome::spawn_live } else { spawn_live };
+                let live = play(url.clone(), self.rects[k], self.view.clone(), self.wake.clone(), self.handle.clone());
                 self.live.insert(k, live);
             }
         }
