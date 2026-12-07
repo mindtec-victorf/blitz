@@ -18,7 +18,7 @@ pub struct VelloGpuRendererOptions {
     pub desired_maximum_frame_latency: u32,
     /// Whether to cache rasterized glyphs in Vello's glyph atlas.
     ///
-    /// Defaults to `false`.
+    /// Defaults to `true`.
     ///
     /// Note: Vello considers atlas-backed glyph caching experimental.
     pub glyph_caching: bool,
@@ -33,7 +33,7 @@ impl Default for VelloGpuRendererOptions {
             base_color: Color::WHITE,
             composite_alpha_mode: anyrender::CompositeAlphaMode::Auto,
             desired_maximum_frame_latency: 2,
-            glyph_caching: false,
+            glyph_caching: true,
         }
     }
 }
@@ -85,7 +85,7 @@ impl VelloGpuRendererOptions {
 
     /// Enable or disable caching of rasterized glyphs in Vello's glyph atlas.
     ///
-    /// Defaults to `false`.
+    /// Defaults to `true`.
     ///
     /// Note: Vello considers atlas-backed glyph caching experimental.
     pub fn glyph_caching(self, glyph_caching: bool) -> Self {
