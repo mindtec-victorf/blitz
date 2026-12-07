@@ -9,6 +9,7 @@ use peniko::kurbo::{Affine, Rect};
 use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -32,6 +33,10 @@ const BAND_BUDGET: usize = 256 << 20;
 const BAKERS: usize = 2;
 const SETTLE: Duration = Duration::from_millis(150);
 const UPLOAD_BUDGET: usize = 6 << 20;
+pub const LIVE_ZOOM: f64 = 0.15;
+pub const LIVE_MAX: usize = 4;
+pub const LIVE_FRAME: Duration = Duration::from_millis(33);
+const LIVE_LOAD: Duration = Duration::from_secs(5);
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
 /// current Tokio runtime. An unreadable page, or one answered with an error status, comes back empty after its URL and
@@ -340,6 +345,7 @@ pub struct Baked {
     pub bands: Vec<ImageData>,
     pub quarter: Vec<Option<ImageData>>,
     pub blank: Vec<Option<Color>>,
+    pub animated: bool,
 }
 
 /// The [`pieces_at`] `QUARTER` scale of a page of `size` CSS px whose display list is `scene` and whose
@@ -361,9 +367,11 @@ pub fn quarter_pieces(
 
 /// Settles `doc`, a page of `size` (width, height) CSS px, with [`settle`], records its paint with [`paint`] and
 /// rasterizes its `TINY` texture and its `QUARTER` pieces, returning the display list as `scene`, the `TINY` texture as
-/// `tiny`, its [`pieces`] as `bands`, the [`quarter_pieces`] as `quarter` and the page's [`blank_strips`] as `blank`.
+/// `tiny`, its [`pieces`] as `bands`, the [`quarter_pieces`] as `quarter`, the page's [`blank_strips`] as `blank` and, as
+/// `animated`, whether the page still runs animations or transitions once settled.
 pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     settle(doc);
+    let animated = doc.is_animating();
     let scene = paint(doc, size);
     let tiny = bake_one(&scene, size, TINY);
     let blank = blank_strips(&scene, size);
@@ -377,6 +385,45 @@ pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
         blank,
         scene: Arc::new(scene),
         size,
+        animated,
+    }
+}
+
+/// A screen playing its animations: the thread started by [`spawn_live`] stops once `stop` is set, and `scene` holds the
+/// display list of its latest frame.
+pub struct Live {
+    stop: Arc<AtomicBool>,
+    scene: Arc<Mutex<Option<Arc<Scene>>>>,
+    size: (f64, f64),
+}
+
+/// Starts a thread that opens the page at `url` as [`open`] does with a `size` viewport, waiting up to `LIVE_LOAD` for
+/// its resources, inside the Tokio runtime `handle`, then until stopped resolves its style and layout at the seconds
+/// elapsed since it opened, records its paint with [`paint`], stores it as the latest frame and calls `wake`, once every
+/// `LIVE_FRAME` at most.
+pub fn spawn_live(url: Url, size: (f64, f64), wake: Arc<dyn Fn() + Send + Sync>, handle: tokio::runtime::Handle) -> Live {
+    let live = Live { stop: Arc::new(AtomicBool::new(false)), scene: Arc::new(Mutex::new(None)), size };
+    let (stop, slot) = (live.stop.clone(), live.scene.clone());
+    std::thread::spawn(move || {
+        let _guard = handle.enter();
+        let (mut doc, _) = open(&url, size, LIVE_LOAD);
+        let start = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            let frame = Instant::now();
+            doc.as_mut().resolve(start.elapsed().as_secs_f64());
+            let scene = Arc::new(paint(&mut doc, size));
+            *slot.lock().unwrap() = Some(scene);
+            wake();
+            std::thread::sleep(LIVE_FRAME.saturating_sub(frame.elapsed()));
+        }
+    });
+    live
+}
+
+impl Drop for Live {
+    /// Stops the thread playing the screen.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -806,6 +853,8 @@ fn spawn_bakers(
 }
 
 pub struct Engine {
+    urls: Vec<Url>,
+    live: HashMap<usize, Live>,
     rects: Vec<Rect>,
     screens: Vec<Option<Baked>>,
     loaded: usize,
@@ -865,6 +914,8 @@ impl Engine {
         let (baker_outbox, from_baker) = channel();
         spawn_bakers(jobs.clone(), baker_outbox, wake.clone());
         Self {
+            urls: urls.to_vec(),
+            live: HashMap::new(),
             stale: rects.iter().flat_map(|&r| tiles_of(r)).collect(),
             screens: rects.iter().map(|_| None).collect(),
             rects,
@@ -925,11 +976,14 @@ impl Engine {
     }
 
     /// Shows screen `k` in the box `rect` and loads it again from `url` with `rect`'s size as its viewport, on a thread of
-    /// its own that waits for the page's linked resources up to `LATE_WAIT` and then calls the engine's `wake`. The
+    /// its own that waits for the page's linked resources up to `LATE_WAIT` and then calls the engine's `wake`; a screen
+    /// playing its animations stops and starts again from the new page when next chosen. The
     /// version already loaded stays on the board, at its own size, until the new one arrives; a version whose size no
     /// longer matches the screen's box when it arrives is dropped.
     pub fn reload(&mut self, k: usize, url: Url, rect: Rect) {
         self.set_rect(k, rect);
+        self.live.remove(&k);
+        self.urls[k] = url.clone();
         let (out, wake, handle) = (
             self.to_screens.clone(),
             self.wake.clone(),
@@ -989,6 +1043,47 @@ impl Engine {
         }
     }
 
+    /// Chooses which of the screens `shown` play their animations at camera `cam` in a `view_w` x `view_h` view: those
+    /// marked `animated` whose page is at its current size, at zoom `LIVE_ZOOM` or above, the `LIVE_MAX` nearest the
+    /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, stops the screens no longer chosen, and
+    /// returns the latest frame of each chosen screen that has one.
+    fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Scene>> {
+        let (zoom, px, py) = cam;
+        let (cx, cy) = (px + view_w / zoom / 2.0, py + view_h / zoom / 2.0);
+        let mut chosen: Vec<usize> = if zoom < LIVE_ZOOM {
+            Vec::new()
+        } else {
+            shown
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    let size = (self.rects[k].width(), self.rects[k].height());
+                    self.screens[k].as_ref().is_some_and(|s| s.animated && s.size == size)
+                })
+                .collect()
+        };
+        let far = |k: &usize| {
+            let c = self.rects[*k].center();
+            (c.x - cx).powi(2) + (c.y - cy).powi(2)
+        };
+        chosen.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        chosen.truncate(LIVE_MAX);
+        self.live.retain(|k, live| chosen.contains(k) && live.size == (self.rects[*k].width(), self.rects[*k].height()));
+        for &k in &chosen {
+            if !self.live.contains_key(&k)
+                && let Some(url) = self.urls.get(k)
+            {
+                let size = (self.rects[k].width(), self.rects[k].height());
+                let live = spawn_live(url.clone(), size, self.wake.clone(), self.handle.clone());
+                self.live.insert(k, live);
+            }
+        }
+        self.live
+            .iter()
+            .filter_map(|(&k, live)| live.scene.lock().unwrap().clone().map(|s| (k, s)))
+            .collect()
+    }
+
     /// Draws one frame of the board into `painter` for camera `cam` (`(zoom, pan_x, pan_y)`, the board point at the
     /// view's top-left corner in board units) in a `view_w` x `view_h` view, over `background` when set. First passes
     /// the camera and view on to the loaders (letting them start), stores the screens they have finished, replacing the
@@ -998,7 +1093,8 @@ impl Engine {
     /// fit in `UPLOAD_BUDGET` (at least one), calling the engine's `wake` while some are left and, for a rebuild put off,
     /// once it is due; the bakers' queue is emptied. Above it, each visible screen is drawn as [`draw_board`] draws it at
     /// the scale [`tier`] picks for the zoom [`texture_zoom`] gives for the time the camera has been still (calling `wake`
-    /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists):
+    /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists),
+    /// except the screens [`Engine::play`] chooses, each drawn by replaying the latest frame of its animations once it has one:
     /// above 100% by replaying its display list; otherwise as the [`pieces`] of its texture at that scale that meet the
     /// view. A piece whose page area [`blank_strips`] finds blank is drawn as a solid fill of its color, never
     /// rasterized. A `QUARTER` piece is the screen's own, from [`quarter_pieces`], never cached nor baked on request. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
@@ -1046,6 +1142,7 @@ impl Engine {
         self.receive_bands();
         let mut spent = 0;
         if zoom <= TINY {
+            self.live.clear();
             self.jobs.0.lock().unwrap().queue.clear();
             if !self.stale.is_empty()
                 && (self.tiles.is_empty() || self.mosaic_at.elapsed() >= MOSAIC_EVERY)
@@ -1102,7 +1199,11 @@ impl Engine {
         let mut plan = HashMap::new();
         let mut behind = false;
         let shown = visible(&self.rects, cam, view_w, view_h);
+        let playing = self.play(&shown, cam, view_w, view_h);
         for &k in &shown {
+            if playing.contains_key(&k) {
+                continue;
+            }
             let (Some(screen), Some(t)) = (&self.screens[k], tier(pick)) else {
                 continue;
             };
@@ -1235,7 +1336,9 @@ impl Engine {
                 })
         };
         let replay = tier(pick).is_none();
-        let scene = |k: usize| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene);
+        let scene = |k: usize| {
+            playing.get(&k).map(|s| &**s).or_else(|| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene))
+        };
         let shown = draw_board(
             painter,
             &self.rects,
@@ -1252,8 +1355,9 @@ impl Engine {
 }
 
 impl Drop for Engine {
-    /// Tells the loader and baker threads to stop.
+    /// Tells the loader, baker and playing threads to stop.
     fn drop(&mut self) {
+        self.live.clear();
         if let Ok(mut view) = self.view.lock() {
             view.stop = true;
         }
@@ -1615,6 +1719,7 @@ mod tests {
             blank,
             scene: Arc::new(scene),
             size,
+            animated: false,
         };
         engine.to_screens.send((0, screen)).unwrap();
         engine.paint(&mut Scene::new(), cam, 800.0, 3000.0);
@@ -1647,5 +1752,42 @@ mod tests {
             visible(&rects, (0.5, -400.0, 0.0), 2400.0, 300.0),
             vec![0, 1, 2]
         );
+    }
+
+    /// Writes `html` to a fresh file under the temporary folder and returns its `file:` URL.
+    fn page(name: &str, html: &str) -> Url {
+        let path = std::env::temp_dir().join(format!("anyfeedback-board-{name}-{}.html", std::process::id()));
+        std::fs::write(&path, html).unwrap();
+        Url::from_file_path(path).unwrap()
+    }
+
+    #[test]
+    fn an_endless_animation_marks_the_screen_animated_and_plays_frames() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = runtime.enter();
+        let moving = page("moving", "<style>@keyframes m{to{transform:translateX(100px)}}div{width:20px;height:20px;background:red;animation:m 1s linear infinite}</style><div></div>");
+        let still = page("still", "<div style='width:20px;height:20px;background:red'></div>");
+        let size = (200.0, 100.0);
+        let handle = runtime.handle().clone();
+        let (a, b) = std::thread::spawn({
+            let (moving, still) = (moving.clone(), still.clone());
+            move || {
+                let _g = handle.enter();
+                (baked(&mut load(&moving, size), size).animated, baked(&mut load(&still, size), size).animated)
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(a);
+        assert!(!b);
+        let frames = Arc::new(Mutex::new(0usize));
+        let count = frames.clone();
+        let live = spawn_live(moving, size, Arc::new(move || *count.lock().unwrap() += 1), runtime.handle().clone());
+        let until = Instant::now() + Duration::from_secs(10);
+        while *frames.lock().unwrap() < 3 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(*frames.lock().unwrap() >= 3);
+        assert!(live.scene.lock().unwrap().is_some());
     }
 }
