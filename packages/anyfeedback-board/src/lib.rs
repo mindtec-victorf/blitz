@@ -338,23 +338,43 @@ pub struct Baked {
     pub size: (f64, f64),
     pub tiny: ImageData,
     pub bands: Vec<ImageData>,
+    pub quarter: Vec<Option<ImageData>>,
     pub blank: Vec<Option<Color>>,
 }
 
+/// The [`pieces_at`] `QUARTER` scale of a page of `size` CSS px whose display list is `scene` and whose
+/// [`blank_strips`] are `blank`, each rasterized with [`bake_piece`], or none for a piece whose area is blank.
+pub fn quarter_pieces(
+    scene: &Scene,
+    size: (f64, f64),
+    blank: &[Option<Color>],
+) -> Vec<Option<ImageData>> {
+    pieces_at(size, QUARTER)
+        .into_iter()
+        .map(|(piece, area)| {
+            solid_color(blank, area)
+                .is_none()
+                .then(|| bake_piece(scene, QUARTER, piece))
+        })
+        .collect()
+}
+
 /// Settles `doc`, a page of `size` (width, height) CSS px, with [`settle`], records its paint with [`paint`] and
-/// rasterizes its `TINY` texture, returning the display list as `scene`, the texture as `tiny`, its [`pieces`] as
-/// `bands` and the page's [`blank_strips`] as `blank`.
+/// rasterizes its `TINY` texture and its `QUARTER` pieces, returning the display list as `scene`, the `TINY` texture as
+/// `tiny`, its [`pieces`] as `bands`, the [`quarter_pieces`] as `quarter` and the page's [`blank_strips`] as `blank`.
 pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     settle(doc);
     let scene = paint(doc, size);
     let tiny = bake_one(&scene, size, TINY);
+    let blank = blank_strips(&scene, size);
     Baked {
         bands: pieces(tiny.width, tiny.height)
             .into_iter()
             .map(|p| cut(&tiny, p))
             .collect(),
+        quarter: quarter_pieces(&scene, size, &blank),
         tiny,
-        blank: blank_strips(&scene, size),
+        blank,
         scene: Arc::new(scene),
         size,
     }
@@ -880,7 +900,8 @@ impl Engine {
         self.rects.is_empty()
     }
 
-    /// How many screens have come in from the loaders at least once, as of the last [`Engine::paint`].
+    /// How many screens have come in from the loaders at least once, `TINY` texture and `QUARTER` pieces included, as of
+    /// the last [`Engine::paint`].
     pub fn loaded(&self) -> usize {
         self.loaded
     }
@@ -980,7 +1001,7 @@ impl Engine {
     /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists):
     /// above 100% by replaying its display list; otherwise as the [`pieces`] of its texture at that scale that meet the
     /// view. A piece whose page area [`blank_strips`] finds blank is drawn as a solid fill of its color, never
-    /// rasterized. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
+    /// rasterized. A `QUARTER` piece is the screen's own, from [`quarter_pieces`], never cached nor baked on request. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
     /// missing from the cache is queued for the bakers, those in view first, unless one is baking it. Pieces within a
     /// quarter of the view's size around it are queued and kept too. Where a piece in view is not drawn, the pieces of
     /// the nearest scale (the larger on a tie) that are all cached and on the GPU are drawn under it, or else the screen's
@@ -1006,7 +1027,7 @@ impl Engine {
             let old = self.screens[k].replace(screen);
             self.stale.extend(tiles_of(self.rects[k]));
             if let Some(old) = old {
-                for t in &old.bands {
+                for t in old.bands.iter().chain(old.quarter.iter().flatten()) {
                     self.resident.remove(&t.data.id());
                 }
                 let gone: Vec<Key> = self
@@ -1103,8 +1124,14 @@ impl Engine {
                     }
                     continue;
                 }
-                if let Some((image, used)) = self.bands.get_mut(&key) {
-                    *used = self.frame;
+                let hit = match t {
+                    1 => screen.quarter[p].as_ref(),
+                    _ => self.bands.get_mut(&key).map(|(image, used)| {
+                        *used = self.frame;
+                        &*image
+                    }),
+                };
+                if let Some(image) = hit {
                     if !in_view {
                         continue;
                     }
@@ -1142,9 +1169,11 @@ impl Engine {
                     cover
                         .iter()
                         .all(|&(u, q, _, _)| {
-                            bands
-                                .get(&(k, u, q))
-                                .is_some_and(|(i, _)| resident.contains(&i.data.id()))
+                            match u {
+                                1 => screen.quarter[q].as_ref(),
+                                _ => bands.get(&(k, u, q)).map(|(i, _)| i),
+                            }
+                            .is_some_and(|i| resident.contains(&i.data.id()))
                         })
                         .then_some(cover)
                 });
@@ -1197,6 +1226,9 @@ impl Engine {
                     let tex = match (t, solid) {
                         (_, Some((color, size))) => Tex::Solid(color, size),
                         (0, None) => Tex::Image(&screens[k].as_ref().unwrap().bands[p]),
+                        (1, None) => {
+                            Tex::Image(screens[k].as_ref().unwrap().quarter[p].as_ref().unwrap())
+                        }
                         _ => Tex::Image(&bands[&(k, t, p)].0),
                     };
                     (tex, SCALES[t], at)
@@ -1530,6 +1562,76 @@ mod tests {
                 .chunks(4)
                 .all(|px| px == [rgba.r, rgba.g, rgba.b, rgba.a])
         );
+    }
+
+    /// A page's `QUARTER` pieces are all baked up front, matching [`bake_piece`], except the blank ones; a board at
+    /// `QUARTER` zoom draws them without queuing work for the bakers or filling the cache, and they stay with the screen
+    /// when the cache is over its budget.
+    #[test]
+    fn quarter_pieces_are_baked_and_kept() {
+        let size = (300.0, 9000.0);
+        let aa = anyrender::AntiAliasing::Enabled;
+        let mut scene = stripes((300.0, 4000.0));
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(0.0, 4000.0, size.0, size.1),
+            aa,
+        );
+        let blank = blank_strips(&scene, size);
+        let quarter = quarter_pieces(&scene, size, &blank);
+        let layout = pieces_at(size, QUARTER);
+        assert_eq!(quarter.len(), 3);
+        assert!(quarter[0].is_some() && quarter[2].is_none());
+        let first = quarter[0].as_ref().unwrap();
+        assert_eq!(
+            first.data.data(),
+            bake_piece(&scene, QUARTER, layout[0].0).data.data()
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let rect = Rect::new(0.0, 0.0, size.0, size.1);
+        let cam = (QUARTER, 0.0, 0.0);
+        let mut engine = Engine::new(
+            &[],
+            vec![rect],
+            cam,
+            800.0,
+            3000.0,
+            Arc::new(|| {}),
+            runtime.handle().clone(),
+        );
+        let tiny = bake_one(&scene, size, TINY);
+        let screen = Baked {
+            bands: pieces(tiny.width, tiny.height)
+                .into_iter()
+                .map(|p| cut(&tiny, p))
+                .collect(),
+            tiny,
+            quarter,
+            blank,
+            scene: Arc::new(scene),
+            size,
+        };
+        engine.to_screens.send((0, screen)).unwrap();
+        engine.paint(&mut Scene::new(), cam, 800.0, 3000.0);
+        assert_eq!(engine.loaded(), 1);
+        assert!(engine.jobs.0.lock().unwrap().queue.is_empty());
+        assert!(engine.bands.is_empty());
+        let id = |q: usize| {
+            engine.screen(0).unwrap().quarter[q]
+                .as_ref()
+                .unwrap()
+                .data
+                .id()
+        };
+        assert!(engine.resident.contains(&id(0)));
+        engine.band_bytes = usize::MAX / 2;
+        engine.evict_bands();
+        assert!(engine.screen(0).unwrap().quarter[1].is_some());
     }
 
     /// Only the screens whose boxes meet the view are visible.
