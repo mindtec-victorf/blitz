@@ -73,6 +73,7 @@ mod paint_tree_incremental;
 mod physical_cssom_size;
 mod pointer_capture;
 mod menu_over_scrim;
+mod svg_sprite;
 mod pointer_events;
 mod pointer_focus;
 mod pointer_leave;

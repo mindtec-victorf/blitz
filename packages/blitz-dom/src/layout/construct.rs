@@ -461,7 +461,7 @@ fn collect_layout_children_with_wrap(
 
         #[cfg(feature = "svg")]
         if matches!(tag_name, "svg") {
-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
+            let outer_html = with_outside_uses(doc, container_node_id, doc.get_node(container_node_id).unwrap().svg_source());
 
             // Remove contruction damage from subtree
             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
@@ -1121,5 +1121,44 @@ pub(crate) fn find_inline_layout_embedded_boxes(
             }
             NodeData::Document(_) => unreachable!(),
         }
+    }
+}
+
+/// `source`, the markup of the `<svg>` element `svg_id`, with a `<defs>` before its closing tag holding a copy (see
+/// [`crate::Node::svg_plain_source`]) of each element of the document that a `<use>` inside it names by `#id` in `href`
+/// or `xlink:href` and that lies outside it, so the symbols of a page-wide sprite draw in every `<svg>` that uses them;
+/// `source` unchanged when there is none.
+#[cfg(feature = "svg")]
+fn with_outside_uses(doc: &BaseDocument, svg_id: NodeId, source: String) -> String {
+    let inside = |mut id: NodeId| loop {
+        if id == svg_id {
+            return true;
+        }
+        match doc.get_node(id).and_then(|n| n.parent) {
+            Some(parent) => id = parent,
+            None => return false,
+        }
+    };
+    let mut defs = String::new();
+    let mut copied = Vec::new();
+    let mut stack = vec![svg_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else { continue };
+        stack.extend(node.children.iter().copied());
+        let Some(el) = node.element_data() else { continue };
+        if el.name.local != local_name!("use") {
+            continue;
+        }
+        let href = el.attrs().iter().find(|a| a.name.local == local_name!("href")).map(|a| a.value.as_str());
+        let Some(target) = href.and_then(|h| h.strip_prefix('#')).and_then(|h| doc.get_element_by_id(h)) else { continue };
+        if inside(target) || copied.contains(&target) {
+            continue;
+        }
+        copied.push(target);
+        defs.push_str(&doc.get_node(target).unwrap().svg_plain_source());
+    }
+    match source.rfind("</") {
+        Some(end) if !defs.is_empty() => format!("{}<defs>{defs}</defs>{}", &source[..end], &source[end..]),
+        _ => source,
     }
 }

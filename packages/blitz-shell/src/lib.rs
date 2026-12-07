@@ -22,7 +22,7 @@ mod devtools;
 
 pub use crate::application::BlitzApplication;
 pub use crate::event::{BlitzShellEvent, BlitzShellProxy};
-pub use crate::window::{RetainedRender, View, WindowConfig};
+pub use crate::window::{RetainedRender, View, WindowConfig, frames_presented};
 
 #[cfg(feature = "data-uri")]
 pub use crate::net::DataUriNetProvider;

@@ -69,6 +69,7 @@ pub use config::Config;
 pub use event_handlers::WinitEventHandlerId;
 pub use hooks::{use_back_button, use_window_event};
 pub use shortcut::KeyboardShortcut;
+pub use blitz_shell::frames_presented;
 pub use winit;
 pub use winit::dpi::{LogicalSize, PhysicalSize};
 pub use winit::window::WindowAttributes;

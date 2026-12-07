@@ -168,6 +168,21 @@ impl Node {
         output
     }
 
+    /// This element as SVG markup with only its own attributes, no computed paint and `currentColor` left as written, for
+    /// copying it into another `<svg>` whose paint it then inherits.
+    pub fn svg_plain_source(&self) -> String {
+        let mut output = String::new();
+        let opts = SerializeOpts {
+            style: OutputStyle::Normal,
+            resolve_current_color: false,
+            xml_namespaces: true,
+            skip_root_transform: false,
+            skip_root_background: false,
+        };
+        self.write_outer_html_in_style(&mut output, opts, 0);
+        output
+    }
+
     /// The computed SVG paint of this element as CSS declarations for usvg, which does not run
     /// the document's style sheets: `fill` and `stroke` (`none` or a colour with `currentColor`
     /// resolved; paint servers and context paints are left to the element's attributes),

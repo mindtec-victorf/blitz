@@ -22,6 +22,14 @@ use std::any::Any;
 use std::sync::Arc;
 use std::task::Waker;
 use web_time::Instant;
+
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Return how many frames every window of this process has presented since it started; reading it twice a second apart
+/// gives the frames per second.
+pub fn frames_presented() -> u64 {
+    FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
 use winit::event::{ButtonSource, ElementState, MouseButton, PointerKind};
 use winit::event_loop::{ActiveEventLoop, DndAction};
 use winit::window::{Theme, WindowAttributes, WindowId};
@@ -580,6 +588,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         let started = Instant::now();
         let mut ui_painted = false;
         if !is_blocked && is_visible {
+            FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ui_dirty = std::mem::take(&mut self.ui_dirty);
             let ui_changed = paint_dirty || relive || ui_dirty || self.ui_layers.is_none();
             if let Some(t) = &mut self.trace {
