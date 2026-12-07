@@ -1,0 +1,22 @@
+[package]
+name = "anyfeedback-board"
+description = "Draws a board of HTML screens fast: loads them in the background, bakes textures at several scales and paints what is in view"
+version = "0.1.0"
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyrender = { workspace = true }
+anyrender_vello_cpu = { workspace = true, features = ["multithreading"] }
+blitz-dom = { workspace = true }
+blitz-html = { workspace = true }
+blitz-net = { workspace = true }
+blitz-paint = { workspace = true }
+blitz-traits = { workspace = true }
+peniko = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+url = { workspace = true }

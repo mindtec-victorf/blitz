@@ -5,15 +5,16 @@ use anyrender::{PaintScene, Scene, WindowRenderer};
 use anyrender_vello_gpu::VelloGpuWindowRenderer as VelloWindowRenderer;
 use blitz_dom::BaseDocument;
 use blitz_html::HtmlDocument;
+use anyfeedback_board::{View, spawn_loaders};
 use board::{
-    Baked, FH, FW, LOD, TINY, bake_one, baked, draw_mosaic, mosaic_tile, open, tiles_of, board_size, css_path, draw_board, draw_flow, flow, grid, label, label_image, load, save_local, save_png,
-    sweep_camera, visible,
+    BOARD, Baked, Engine, FH, FW, board_size, css_path, draw_board, draw_flow, file_url, flow, grid, label, label_image, load, rects, save_local, save_png,
+    stress_camera, sweep_camera,
 };
-use peniko::kurbo::{Affine, Circle};
+use peniko::kurbo::{Affine, Circle, Rect};
 use peniko::{Color, Fill};
 use peniko::ImageData;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::HashMap;
+use std::sync::mpsc::channel;
 use std::sync::Mutex;
 use std::{path::Path, sync::Arc, time::Instant};
 use winit::application::ApplicationHandler;
@@ -27,12 +28,8 @@ const MIN_ZOOM: f64 = 0.02;
 const MAX_ZOOM: f64 = 4.0;
 const LINE_PX: f64 = 40.0;
 const SWEEP_SECS: f64 = 20.0;
-const FULL_CACHE: usize = 16;
 const CLICK_SLOP: f64 = 4.0;
 const PIN_RADIUS: f64 = 8.0;
-const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-const LATE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-const MOSAIC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct Camera {
     zoom: f64,
@@ -88,18 +85,8 @@ struct Canvas {
     docs: HashMap<usize, HtmlDocument>,
     pins: Vec<Pin>,
     press: Option<PhysicalPosition<f64>>,
-    screens: Vec<Option<Baked>>,
+    engine: Engine,
     loaded: usize,
-    from_loader: Receiver<(usize, Baked)>,
-    view: Arc<Mutex<View>>,
-    tiles: HashMap<(i64, i64), ImageData>,
-    stale: HashSet<(i64, i64)>,
-    mosaic_at: Instant,
-    full: HashMap<usize, ImageData>,
-    full_order: VecDeque<usize>,
-    pending: HashSet<usize>,
-    to_baker: Sender<(usize, Arc<Scene>)>,
-    from_baker: Receiver<(usize, Arc<Scene>, ImageData)>,
     window: Option<Arc<dyn Window>>,
     renderer: VelloWindowRenderer,
     camera: Option<Camera>,
@@ -108,6 +95,7 @@ struct Canvas {
     dragging: bool,
     modifiers: ModifiersState,
     animate: bool,
+    stress: bool,
     frames: u32,
     frame_ms: f64,
     worst_ms: f64,
@@ -115,82 +103,6 @@ struct Canvas {
     since: Instant,
     started: Instant,
     first: bool,
-}
-
-type View = ((f64, f64, f64), f64, f64, bool);
-
-/// Starts one thread per spare CPU core that loads every screen of `files` (laid out at `origins`) inside the
-/// Tokio runtime `handle`, sending each as `(index, screen)` to `out` and then calling `wake`. The threads wait until
-/// `view`, which holds the camera `(zoom, pan_x, pan_y)`, the window width and height and whether loading may
-/// start, lets them start. Each thread takes next the screen not yet taken whose centre is nearest the centre of the
-/// view in `view`, so the screens in sight load first, and sends it once its resources have arrived or after
-/// `FIRST_WAIT`, whichever comes first. A screen sent with resources still on the way is sent again once they have
-/// all arrived or `LATE_WAIT` has passed, checked between the screens the thread takes next and, once none is left,
-/// every 5 ms. The threads stop once they have nothing left to send or `out` is closed.
-fn spawn_loaders(
-    files: &[String],
-    origins: &[(f64, f64)],
-    view: Arc<Mutex<View>>,
-    out: Sender<(usize, Baked)>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    handle: tokio::runtime::Handle,
-) {
-    let left = Arc::new(Mutex::new((0..files.len()).collect::<Vec<_>>()));
-    let files: Arc<Vec<String>> = Arc::new(files.to_vec());
-    let origins: Arc<Vec<(f64, f64)>> = Arc::new(origins.to_vec());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    for _ in 0..workers {
-        let (left, files, origins, view, out, wake, handle) =
-            (left.clone(), files.clone(), origins.clone(), view.clone(), out.clone(), wake.clone(), handle.clone());
-        std::thread::spawn(move || {
-            let _guard = handle.enter();
-            while !view.lock().unwrap().3 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let mut late: Vec<(usize, HtmlDocument, Arc<blitz_net::Provider>, Instant)> = Vec::new();
-            loop {
-                let mut i = 0;
-                while i < late.len() {
-                    late[i].1.resolve(0.0);
-                    if late[i].2.is_empty() || late[i].3.elapsed() >= LATE_WAIT {
-                        let (k, mut doc, _, _) = late.swap_remove(i);
-                        if out.send((k, baked(&mut doc))).is_err() {
-                            return;
-                        }
-                        wake();
-                    } else {
-                        i += 1;
-                    }
-                }
-                let next = {
-                    let ((zoom, px, py), w, h, _) = *view.lock().unwrap();
-                    let (cx, cy) = (px + w / zoom / 2.0, py + h / zoom / 2.0);
-                    let far = |k: usize| {
-                        let (x, y) = origins[k];
-                        (x + FW / 2.0 - cx).powi(2) + (y + FH / 2.0 - cy).powi(2)
-                    };
-                    let mut left = left.lock().unwrap();
-                    let nearest = (0..left.len()).min_by(|&a, &b| far(left[a]).total_cmp(&far(left[b])));
-                    nearest.map(|i| left.swap_remove(i))
-                };
-                let Some(k) = next else {
-                    if late.is_empty() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
-                };
-                let (mut doc, net) = open(&Path::new(&files[k]).canonicalize().unwrap(), FIRST_WAIT);
-                if out.send((k, baked(&mut doc))).is_err() {
-                    break;
-                }
-                wake();
-                if !net.is_empty() {
-                    late.push((k, doc, net, Instant::now()));
-                }
-            }
-        });
-    }
 }
 
 /// The screen under window pixel `(wx, wy)` for camera `cam` on a board whose screens have their top-left
@@ -222,7 +134,7 @@ impl Canvas {
         let doc: &BaseDocument = self
             .docs
             .entry(k)
-            .or_insert_with(|| load(&Path::new(file).canonicalize().unwrap()));
+            .or_insert_with(|| load(Path::new(file)));
         let Some(hit) = doc.hit(x as f32, y as f32) else {
             return;
         };
@@ -238,44 +150,9 @@ impl Canvas {
         });
     }
 
-    /// Stores the full-size textures the baker thread has finished for the current version of their screen, asks it for each loaded screen in `shown` that
-    /// has neither a texture nor a pending request, and keeps at most `FULL_CACHE` textures (or all of `shown`, when
-    /// more are visible) by dropping the least recently added ones that are not in `shown`.
-    fn cache_full(&mut self, shown: &[usize]) {
-        while let Ok((k, scene, image)) = self.from_baker.try_recv() {
-            self.pending.remove(&k);
-            if self.screens[k].as_ref().is_some_and(|s| Arc::ptr_eq(&s.scene, &scene)) {
-                self.full.insert(k, image);
-                self.full_order.push_back(k);
-            }
-        }
-        for &k in shown {
-            if let Some(screen) = &self.screens[k]
-                && !self.full.contains_key(&k)
-                && self.pending.insert(k)
-            {
-                let _ = self.to_baker.send((k, screen.scene.clone()));
-            }
-        }
-        let cap = FULL_CACHE.max(shown.len());
-        let mut i = 0;
-        while self.full_order.len() > cap && i < self.full_order.len() {
-            let k = self.full_order[i];
-            if shown.contains(&k) {
-                i += 1;
-            } else {
-                self.full_order.remove(i);
-                self.full.remove(&k);
-            }
-        }
-    }
-
-    /// Stores the screens the loader threads have finished, replacing the earlier version and full-size texture of a
-    /// screen sent again (printing how long loading took once every screen has come in once) and renders one frame of the board with the current camera (fitting the whole board on the first frame),
-    /// passing that camera and the window size on to the loader threads, and drawing the board as its mosaic at or
-    /// below `TINY` zoom after rebuilding the tiles that changed (at most every `MOSAIC_EVERY`, but at once when there
-    /// are none yet),
-    /// then, once per second, prints and shows in the window title the fps, mean frame time, the longest gap
+    /// Renders one frame of the board with the current camera (fitting the whole board on the first frame) as
+    /// [`Engine::paint`] draws it, with the flow and the pins over it, printing how long loading took once every screen
+    /// has come in once, then, once per second, prints and shows in the window title the fps, mean frame time, the longest gap
     /// between two frames, zoom and the number of screens drawn. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
     /// down to one screen and back across the board, and the next frame is asked for at once, to measure the
     /// sustained frame rate.
@@ -290,53 +167,18 @@ impl Canvas {
         });
         if self.animate {
             let (bw, bh) = board_size(&self.origins, &self.decisions.iter().map(|(r, _)| *r).collect::<Vec<_>>());
-            let t = (self.started.elapsed().as_secs_f64() / SWEEP_SECS).fract();
-            (camera.zoom, camera.x, camera.y) = sweep_camera(t, bw, bh, w, h);
+            let secs = self.started.elapsed().as_secs_f64();
+            (camera.zoom, camera.x, camera.y) =
+                if self.stress { stress_camera(secs, bw, bh, w, h) } else { sweep_camera((secs / SWEEP_SECS).fract(), bw, bh, w, h) };
         }
         let cam = (camera.zoom, camera.x, camera.y);
         let zoom = camera.zoom;
-        *self.view.lock().unwrap() = (cam, w, h, true);
-        while let Ok((k, screen)) = self.from_loader.try_recv() {
-            let again = self.screens[k].replace(screen).is_some();
-            self.stale.extend(tiles_of(self.origins[k]));
-            if again {
-                self.full.remove(&k);
-                self.full_order.retain(|&f| f != k);
-                continue;
-            }
-            self.loaded += 1;
-            if self.loaded == self.screens.len() {
-                println!("telas carregadas: {} em {:.0} ms", self.loaded, self.started.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
         let started = Instant::now();
-        let far = zoom <= TINY;
-        if far && !self.stale.is_empty() && (self.tiles.is_empty() || self.mosaic_at.elapsed() >= MOSAIC_EVERY) {
-            for tile in std::mem::take(&mut self.stale) {
-                let screens = &self.screens;
-                self.tiles.insert(tile, mosaic_tile(tile, &self.origins, |k| screens[k].as_ref().map(|s| &s.tiny)));
-            }
-            self.mosaic_at = Instant::now();
-        }
-        if zoom > LOD && zoom <= 1.0 {
-            self.cache_full(&visible(&self.origins, cam, w, h));
-        }
         let mut drawn = 0;
-        let (screens, origins, full) = (&self.screens, &self.origins, &self.full);
-        let texture = |k: usize| {
-            let s = screens[k].as_ref()?;
-            s.texture(zoom, full.get(&k))
-        };
-        let scene = |k: usize| screens[k].as_ref().map(|s| &*s.scene);
-        let (pins, edges, edge_labels, decisions, labels, tiles) =
-            (&self.pins, &self.edges, &self.edge_labels, &self.decisions, &self.labels, &self.tiles);
+        let (engine, origins, pins, edges, edge_labels, decisions, labels) =
+            (&mut self.engine, &self.origins, &self.pins, &self.edges, &self.edge_labels, &self.decisions, &self.labels);
         self.renderer.render(|p| {
-            if far {
-                draw_mosaic(p, tiles, cam, w, h);
-                drawn = visible(origins, cam, w, h).len();
-            } else {
-                drawn = draw_board(p, origins, texture, scene, cam, w, h);
-            }
+            drawn = engine.paint(p, cam, w, h);
             draw_flow(p, origins, decisions, edges, edge_labels, labels, cam, w, h);
             for pin in pins {
                 let (x, y) = origins[pin.screen];
@@ -352,6 +194,10 @@ impl Canvas {
                 );
             }
         });
+        if self.loaded < self.engine.len() && self.engine.loaded() == self.engine.len() {
+            println!("telas carregadas: {} em {:.0} ms", self.engine.len(), self.started.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.loaded = self.engine.loaded();
         self.frame_ms += started.elapsed().as_secs_f64() * 1000.0;
         self.frames += 1;
         let now = Instant::now();
@@ -439,11 +285,10 @@ impl ApplicationHandler for Canvas {
                     match self.moving {
                         Some(k) => {
                             let shift = ((position.x - pointer.x) / camera.zoom, (position.y - pointer.y) / camera.zoom);
-                            self.stale.extend(tiles_of(self.origins[k]));
                             let origin = &mut self.origins[k];
                             origin.0 += shift.0;
                             origin.1 += shift.1;
-                            self.stale.extend(tiles_of(*origin));
+                            self.engine.set_rect(k, Rect::from_origin_size(*origin, (FW, FH)));
                             for (decision, anchor) in self.decisions.iter_mut().zip(&self.anchors) {
                                 if *anchor == Some(k) {
                                     decision.0 = decision.0 + peniko::kurbo::Vec2::new(shift.0, shift.1);
@@ -531,7 +376,8 @@ impl ApplicationHandler for Canvas {
 /// `(x, y)` of its screen, or `html` when no element is there, separated by a tab.
 /// With `CANVAS_SHOT=<file.png>` no window opens: once every screen has its resources (or has waited `LATE_WAIT`),
 /// the whole board, fitted to 1600x1000 and drawn on the CPU from the textures with its arrows, is saved to that PNG file.
-/// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out, redrawing as fast as the GPU allows. The fps, frame time,
+/// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out (with `CANVAS_ANIMATE=stress` it follows
+/// [`stress_camera`] instead), redrawing as fast as the GPU allows. The fps, frame time,
 /// zoom and screens drawn are printed and shown in the title once per second. A `primeiro quadro` line is printed once the
 /// first frame is drawn. The wgpu backend and adapter
 /// follow `WGPU_BACKEND` (e.g. `vulkan`) and `WGPU_ADAPTER_NAME`; an unset `WGPU_BACKEND` means the platform's own API.
@@ -564,7 +410,7 @@ fn main() {
         .and_then(|(x, y)| Some((x.ok()?, y.ok()?)))
     {
         for file in &files {
-            let doc = load(&Path::new(file).canonicalize().unwrap());
+            let doc = load(Path::new(file));
             let doc: &BaseDocument = &doc;
             let selector = doc.hit(x, y).map_or_else(|| "html".to_string(), |hit| css_path(doc, hit.node_id));
             println!("{file}	{selector}");
@@ -573,13 +419,14 @@ fn main() {
     }
     let handle = rt.handle().clone();
     let (bw, bh) = board_size(&origins, &decisions.iter().map(|(r, _)| *r).collect::<Vec<_>>());
-    let (to_screens, from_loader) = channel();
+    let urls: Vec<_> = files.iter().map(|f| file_url(Path::new(f))).collect();
     if let Ok(shot) = std::env::var("CANVAS_SHOT") {
+        let (to_screens, from_loader) = channel();
         let (w, h) = (1600u32, 1000u32);
         let c = Camera::fit(bw, bh, w as f64, h as f64);
         let cam = (c.zoom, c.x, c.y);
-        let view = Arc::new(Mutex::new((cam, w as f64, h as f64, true)));
-        spawn_loaders(&files, &origins, view, to_screens, Arc::new(|| {}), handle);
+        let view = Arc::new(Mutex::new(View { cam, w: w as f64, h: h as f64, go: true, stop: false }));
+        spawn_loaders(&urls, &rects(&origins), view, to_screens, Arc::new(|| {}), handle);
         let mut screens: Vec<Option<Baked>> = files.iter().map(|_| None).collect();
         for (k, screen) in from_loader.iter() {
             screens[k] = Some(screen);
@@ -601,20 +448,8 @@ fn main() {
     let event_loop = EventLoop::new().unwrap();
     let proxy = event_loop.create_proxy();
     let fit = Camera::fit(bw, bh, 1600.0, 1000.0);
-    let view = Arc::new(Mutex::new(((fit.zoom, fit.x, fit.y), 1600.0, 1000.0, false)));
-    spawn_loaders(&files, &origins, view.clone(), to_screens, Arc::new(move || proxy.wake_up()), handle);
-    let (to_baker, baker_inbox) = channel::<(usize, Arc<Scene>)>();
-    let (baker_outbox, from_baker) = channel();
-    std::thread::spawn(move || {
-        for (k, scene) in baker_inbox {
-            let image = bake_one(&scene, 1.0);
-            if baker_outbox.send((k, scene, image)).is_err() {
-                break;
-            }
-        }
-    });
-    let screens = files.iter().map(|_| None).collect();
-    let stale = origins.iter().flat_map(|&o| tiles_of(o)).collect();
+    let mut engine = Engine::new(&urls, rects(&origins), (fit.zoom, fit.x, fit.y), 1600.0, 1000.0, Arc::new(move || proxy.wake_up()), handle);
+    engine.background = Some(BOARD);
     let canvas = Canvas {
         files,
         origins,
@@ -628,18 +463,8 @@ fn main() {
         docs: HashMap::new(),
         pins: Vec::new(),
         press: None,
-        screens,
+        engine,
         loaded: 0,
-        from_loader,
-        view,
-        tiles: HashMap::new(),
-        stale,
-        mosaic_at: Instant::now(),
-        full: HashMap::new(),
-        full_order: VecDeque::new(),
-        pending: HashSet::new(),
-        to_baker,
-        from_baker,
         window: None,
         renderer: VelloWindowRenderer::new(),
         camera: None,
@@ -647,7 +472,8 @@ fn main() {
         pointer: PhysicalPosition::new(0.0, 0.0),
         dragging: false,
         modifiers: ModifiersState::empty(),
-        animate: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "1"),
+        animate: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "1" || v == "stress"),
+        stress: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "stress"),
         frames: 0,
         frame_ms: 0.0,
         worst_ms: 0.0,

@@ -17,6 +17,7 @@ members = [
     "packages/blitz-test-harness",
     "packages/parley_code_editor",
     "packages/parley_web",
+    "packages/anyfeedback-board",
     "apps/browser",
     "apps/browser/persistence",
     "apps/readme",
@@ -265,6 +266,7 @@ log-frame-times = ["dioxus-native/log-frame-times"]
 log-phase-times = ["dioxus-native/log-phase-times"]
 
 [dev-dependencies]
+anyfeedback-board = { path = "./packages/anyfeedback-board" }
 anyrender = { workspace = true }
 anyrender_vello = { workspace = true }
 anyrender_vello_cpu = { workspace = true, features = ["multithreading"] }

@@ -302,6 +302,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyfeedback-board"
+version = "0.1.0"
+dependencies = [
+ "anyrender",
+ "anyrender_vello_cpu",
+ "blitz-dom",
+ "blitz-html",
+ "blitz-net",
+ "blitz-paint",
+ "blitz-traits",
+ "peniko",
+ "reqwest",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1004,6 +1021,7 @@ dependencies = [
 name = "blitz-examples"
 version = "0.0.1"
 dependencies = [
+ "anyfeedback-board",
  "anyrender",
  "anyrender_vello",
  "anyrender_vello_cpu",

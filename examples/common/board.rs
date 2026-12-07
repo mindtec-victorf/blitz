@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[allow(unused_imports)]
+pub use anyfeedback_board::{Baked, Engine, LOD, stress_camera, sweep_camera};
 use anyrender::{PaintScene, Scene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::{BaseDocument, DocumentConfig, NodeId, util::Color};
@@ -15,52 +17,28 @@ pub const FW: f64 = 1440.0;
 pub const FH: f64 = 900.0;
 pub const GAP: f64 = 240.0;
 pub const COLS: usize = 8;
-pub const LOD: f64 = 0.5;
-pub const TINY: f64 = 0.125;
-pub const QUARTER: f64 = 0.25;
-pub const TILE: u32 = 2048;
+pub const BOARD: Color = Color::from_rgb8(0xe9, 0xe7, 0xe2);
 const LABEL_MIN_PX: f64 = 100.0;
 
-/// Loads the HTML file at `path` as a 1440x900 document, fetches its linked resources and resolves style and
-/// layout with animations settled as [`settle`] settles them. Must run inside a Tokio runtime.
+/// The `file:` URL of the HTML file at `path`, made absolute. Panics when the file does not exist.
+pub fn file_url(path: &Path) -> url::Url {
+    url::Url::from_file_path(path.canonicalize().unwrap()).unwrap()
+}
+
+/// Loads the HTML file at `path` as a 1440x900 document with [`anyfeedback_board::load`]. Must run inside a Tokio runtime.
 pub fn load(path: &Path) -> HtmlDocument {
-    let (mut doc, _) = open(path, std::time::Duration::MAX);
-    settle(&mut doc);
-    doc
+    anyfeedback_board::load(&file_url(path), (FW, FH))
 }
 
-/// Parses the HTML file at `path` as a 1440x900 document and resolves it until its linked resources have all
-/// arrived or `wait` has passed. Returns the document and the provider fetching its resources, which is empty once
-/// none is still on the way. Must run inside a Tokio runtime.
+/// Parses the HTML file at `path` as a 1440x900 document with [`anyfeedback_board::open`], waiting at most `wait`
+/// for its linked resources. Must run inside a Tokio runtime.
 pub fn open(path: &Path, wait: std::time::Duration) -> (HtmlDocument, Arc<Provider>) {
-    let started = std::time::Instant::now();
-    let html = std::fs::read_to_string(path).unwrap();
-    let net = Arc::new(Provider::new(None));
-    let mut doc = HtmlDocument::from_html(
-        &html,
-        DocumentConfig {
-            base_url: Some(url::Url::from_file_path(path).unwrap().to_string()),
-            net_provider: Some(Arc::clone(&net) as _),
-            viewport: Some(Viewport::new(FW as u32, FH as u32, 1.0, ColorScheme::Light)),
-            ..Default::default()
-        },
-    );
-    loop {
-        doc.resolve(0.0);
-        if net.is_empty() || started.elapsed() >= wait {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    (doc, net)
+    anyfeedback_board::open(&file_url(path), (FW, FH), wait)
 }
 
-/// Resolves style and layout of `doc` with its animations settled at 5 s and the transitions their ending starts
-/// settled at 10 s.
-pub fn settle(doc: &mut HtmlDocument) {
-    doc.as_mut().resolve(0.0);
-    doc.as_mut().resolve(5.0);
-    doc.as_mut().resolve(10.0);
+/// The `FW` x `FH` boxes, in board units, of screens whose top-left corners are `origins`.
+pub fn rects(origins: &[(f64, f64)]) -> Vec<Rect> {
+    origins.iter().map(|&o| Rect::from_origin_size(o, (FW, FH))).collect()
 }
 
 /// A CSS selector for the DOM element `node_id` of `doc` stands for (itself, or the element holding it when it is
@@ -151,19 +129,9 @@ pub fn label(text: &str, width: f64, centered: bool) -> Scene {
     baked
 }
 
-/// Records the viewport paint of `doc` over a white 1440x900 page into a reusable display list.
+/// Records the viewport paint of `doc` over a white 1440x900 page with [`anyfeedback_board::paint`].
 pub fn paint(doc: &mut HtmlDocument) -> Scene {
-    let mut scene = Scene::new();
-    scene.fill(
-        Fill::NonZero,
-        Affine::IDENTITY,
-        Color::WHITE,
-        None,
-        &Rect::new(0.0, 0.0, FW, FH),
-        anyrender::AntiAliasing::Enabled,
-    );
-    paint_scene(&mut scene, doc.as_mut(), 1.0, FW as u32, FH as u32, 0, 0);
-    scene
+    anyfeedback_board::paint(doc, (FW, FH))
 }
 
 /// Loads the HTML file at `path` with [`load`] and records its paint with [`paint`].
@@ -171,117 +139,9 @@ pub fn record(path: &Path) -> Scene {
     paint(&mut load(path))
 }
 
-/// Rasterizes `scene` on the CPU at `scale` into a premultiplied RGBA image of the screen's size times `scale`.
+/// Rasterizes the 1440x900 page `scene` on the CPU at `scale` with [`anyfeedback_board::bake_one`].
 pub fn bake_one(scene: &Scene, scale: f64) -> ImageData {
-    let (w, h) = ((FW * scale) as u32, (FH * scale) as u32);
-    let buf = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
-        |p| scene.replay(p, Affine::scale(scale)),
-        w,
-        h,
-    );
-    ImageData {
-        data: Blob::from(buf),
-        format: ImageFormat::Rgba8,
-        alpha_type: ImageAlphaType::AlphaPremultiplied,
-        width: w,
-        height: h,
-    }
-}
-
-pub struct Baked {
-    pub scene: Arc<Scene>,
-    pub tiny: ImageData,
-    pub quarter: ImageData,
-    pub lod: ImageData,
-}
-
-impl Baked {
-    /// The texture [`tier`] picks for this screen at camera `zoom`, given its full-size texture `full` when there is one.
-    pub fn texture<'a>(&'a self, zoom: f64, full: Option<&'a ImageData>) -> Option<(&'a ImageData, f64)> {
-        tier(zoom, [Some(&self.tiny), Some(&self.quarter), Some(&self.lod), full])
-    }
-}
-
-/// Settles `doc` with [`settle`], records its paint with [`paint`] and rasterizes its `TINY`, `QUARTER` and `LOD`
-/// textures, returning the display list as `scene` and the textures as `tiny`, `quarter` and `lod`.
-pub fn baked(doc: &mut HtmlDocument) -> Baked {
-    settle(doc);
-    let scene = paint(doc);
-    Baked { tiny: bake_one(&scene, TINY), quarter: bake_one(&scene, QUARTER), lod: bake_one(&scene, LOD), scene: Arc::new(scene) }
-}
-
-/// The texture to draw a screen with at camera `zoom`, with the scale it was rasterized at, from its `textures`
-/// rasterized at `TINY`, `QUARTER`, `LOD` and 1.0: none above 100%, where the display list is replayed; otherwise
-/// the smallest present one whose scale is at least `zoom`, or, when none is, the largest present one.
-pub fn tier(zoom: f64, textures: [Option<&ImageData>; 4]) -> Option<(&ImageData, f64)> {
-    if zoom > 1.0 {
-        return None;
-    }
-    let tiers: Vec<_> = textures.into_iter().zip([TINY, QUARTER, LOD, 1.0]).collect();
-    let wanted = tiers.iter().position(|&(_, s)| zoom <= s).unwrap_or(3);
-    tiers[wanted..].iter().find_map(|&(t, s)| t.map(|t| (t, s))).or_else(|| tiers[..wanted].iter().rev().find_map(|&(t, s)| t.map(|t| (t, s))))
-}
-
-/// The mosaic tiles, as `(column, row)`, that the screen whose top-left corner in board units is `origin` overlaps:
-/// tile `(tx, ty)` covers the board from `(tx, ty) * TILE / TINY` on, `TILE / TINY` board units square.
-pub fn tiles_of(origin: (f64, f64)) -> impl Iterator<Item = (i64, i64)> {
-    let span = TILE as f64 / TINY;
-    let (x0, y0) = ((origin.0 / span).floor() as i64, (origin.1 / span).floor() as i64);
-    let (x1, y1) = (((origin.0 + FW) / span).floor() as i64, ((origin.1 + FH) / span).floor() as i64);
-    (x0..=x1).flat_map(move |tx| (y0..=y1).map(move |ty| (tx, ty)))
-}
-
-/// Mosaic tile `(tx, ty)` (see [`tiles_of`]) of a board whose screens have their top-left corners at `origins`: a
-/// transparent `TILE` x `TILE` premultiplied RGBA image holding, at `TINY` scale, the `tiny(k)` texture of every
-/// screen `k` it overlaps, or a white page for a screen without one, later screens over earlier ones.
-pub fn mosaic_tile<'a>(tile: (i64, i64), origins: &[(f64, f64)], tiny: impl Fn(usize) -> Option<&'a ImageData>) -> ImageData {
-    let side = TILE as i64;
-    let mut buf = vec![0u8; (side * side * 4) as usize];
-    let (pw, ph) = ((FW * TINY) as i64, (FH * TINY) as i64);
-    for (k, &origin) in origins.iter().enumerate() {
-        if !tiles_of(origin).any(|t| t == tile) {
-            continue;
-        }
-        let (left, top) = ((origin.0 * TINY).round() as i64 - tile.0 * side, (origin.1 * TINY).round() as i64 - tile.1 * side);
-        let source = tiny(k);
-        let (w, h) = source.map_or((pw, ph), |s| (s.width as i64, s.height as i64));
-        let (x0, x1) = (left.max(0), (left + w).min(side));
-        for y in top.max(0)..(top + h).min(side) {
-            if x0 >= x1 {
-                break;
-            }
-            let row = &mut buf[((y * side + x0) * 4) as usize..((y * side + x1) * 4) as usize];
-            match source {
-                Some(s) => {
-                    let from = (((y - top) * w + x0 - left) * 4) as usize;
-                    row.copy_from_slice(&s.data.data()[from..from + row.len()]);
-                }
-                None => row.fill(255),
-            }
-        }
-    }
-    ImageData {
-        data: Blob::from(buf),
-        format: ImageFormat::Rgba8,
-        alpha_type: ImageAlphaType::AlphaPremultiplied,
-        width: TILE,
-        height: TILE,
-    }
-}
-
-/// Draws the board background over a `view_w` x `view_h` view and, over it, each mosaic tile of `tiles` (keyed as
-/// [`tiles_of`] names them) that is in view for camera `(zoom, pan_x, pan_y)`.
-pub fn draw_mosaic(painter: &mut impl PaintScene, tiles: &std::collections::HashMap<(i64, i64), ImageData>, cam: (f64, f64, f64), view_w: f64, view_h: f64) {
-    let (zoom, px, py) = cam;
-    painter.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgb8(0xe9, 0xe7, 0xe2), None, &Rect::new(0.0, 0.0, view_w, view_h), anyrender::AntiAliasing::Enabled);
-    let span = TILE as f64 / TINY;
-    for (&(tx, ty), image) in tiles {
-        let (sx, sy) = ((tx as f64 * span - px) * zoom, (ty as f64 * span - py) * zoom);
-        if sx > view_w || sy > view_h || sx + span * zoom < 0.0 || sy + span * zoom < 0.0 {
-            continue;
-        }
-        painter.draw_image(ImageBrush { image, sampler: Default::default() }, Affine::translate((sx, sy)) * Affine::scale(zoom / TINY));
-    }
+    anyfeedback_board::bake_one(scene, (FW, FH), scale)
 }
 
 /// Rasterizes each recorded screen once on the CPU at `LOD` scale, the texture drawn in place of the display
@@ -293,14 +153,7 @@ pub fn bake(scenes: &[Scene]) -> Vec<ImageData> {
 /// The indexes of the screens, whose top-left corners in board units are `origins`, whose board rectangle
 /// intersects a `view_w` x `view_h` view for camera `(zoom, pan_x, pan_y)`.
 pub fn visible(origins: &[(f64, f64)], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> Vec<usize> {
-    let (zoom, px, py) = cam;
-    (0..origins.len())
-        .filter(|&k| {
-            let (x, y) = origins[k];
-            let (sx, sy) = ((x - px) * zoom, (y - py) * zoom);
-            sx <= view_w && sy <= view_h && sx + FW * zoom >= 0.0 && sy + FH * zoom >= 0.0
-        })
-        .collect()
+    anyfeedback_board::visible(&rects(origins), cam, view_w, view_h)
 }
 
 /// The top-left corners, in board units, of `count` screens laid out in rows of `COLS` columns `GAP` apart.
@@ -631,9 +484,7 @@ pub fn save_local(folder: &Path, id: &str, (x, y): (f64, f64)) -> std::io::Resul
 }
 
 /// Draws every screen, at its top-left corner `origins[k]`, visible in a `view_w` x `view_h` view for camera
-/// `(zoom, pan_x, pan_y)` (the board point at the view's top-left corner, in board units) over the board background:
-/// as the texture `texture(k)` returns for it together with the scale it was rasterized at, else by replaying the
-/// display list `scene(k)` returns, else, for a screen not loaded yet, as a white page.
+/// `(zoom, pan_x, pan_y)` over the board background, as [`anyfeedback_board::draw_board`] draws them.
 /// Returns how many screens were drawn.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_board<'a>(
@@ -645,81 +496,12 @@ pub fn draw_board<'a>(
     view_w: f64,
     view_h: f64,
 ) -> usize {
-    let (zoom, px, py) = cam;
-    painter.fill(
-        Fill::NonZero,
-        Affine::IDENTITY,
-        Color::from_rgb8(0xe9, 0xe7, 0xe2),
-        None,
-        &Rect::new(0.0, 0.0, view_w, view_h),
-        anyrender::AntiAliasing::Enabled,
-    );
-    let shown = visible(origins, cam, view_w, view_h);
-    for &k in &shown {
-        let (x, y) = origins[k];
-        let at = Affine::translate(((x - px) * zoom, (y - py) * zoom));
-        if let Some((image, scale)) = texture(k) {
-            painter.draw_image(ImageBrush { image, sampler: Default::default() }, at * Affine::scale(zoom / scale));
-        } else if let Some(scene) = scene(k) {
-            scene.replay(painter, at * Affine::scale(zoom));
-        } else {
-            painter.fill(Fill::NonZero, at * Affine::scale(zoom), Color::WHITE, None, &Rect::new(0.0, 0.0, FW, FH), anyrender::AntiAliasing::Enabled);
-        }
-    }
-    shown.len()
-}
-
-/// Camera at fraction `t` (0 to 1) of a sweep over a `board_w` x `board_h` board seen in a `view_w` x `view_h`
-/// view: zoom goes from 0.06 (whole board) to 1.0 (one screen) and back while the view pans from the board's
-/// top-left corner across to its right edge and halfway down. Returns `(zoom, pan_x, pan_y)`, the board point
-/// at the view's top-left corner in board units.
-pub fn sweep_camera(t: f64, board_w: f64, board_h: f64, view_w: f64, view_h: f64) -> (f64, f64, f64) {
-    let zoom = 0.06 + 0.94 * (0.5 - 0.5 * (t * std::f64::consts::TAU).cos());
-    (
-        zoom,
-        t * (board_w - view_w / zoom).max(0.0),
-        0.5 * t * (board_h - view_h / zoom).max(0.0),
-    )
+    anyfeedback_board::draw_board(painter, &rects(origins), texture, scene, cam, view_w, view_h, Some(BOARD))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `tier` picks the smallest texture sharp enough for the zoom, falls back to the nearest one present, and
-    /// replays the display list above 100%.
-    #[test]
-    fn tier_picks_the_smallest_sharp_texture() {
-        let img = |w| ImageData { data: Blob::from(vec![0u8; 4]), format: ImageFormat::Rgba8, alpha_type: ImageAlphaType::AlphaPremultiplied, width: w, height: 1 };
-        let (t, l, f) = (img(1), img(2), img(3));
-        let scale = |z, t, l, f| tier(z, [t, None, l, f]).map(|(_, s)| s);
-        assert_eq!(scale(0.05, Some(&t), Some(&l), Some(&f)), Some(TINY));
-        assert_eq!(scale(0.3, Some(&t), Some(&l), Some(&f)), Some(LOD));
-        assert_eq!(scale(0.8, Some(&t), Some(&l), None), Some(LOD));
-        assert_eq!(scale(0.05, None, Some(&l), None), Some(LOD));
-        assert_eq!(scale(1.5, Some(&t), Some(&l), Some(&f)), None);
-        assert_eq!(tier(0.2, [Some(&t), Some(&l), Some(&f), None]).map(|(_, s)| s), Some(QUARTER));
-    }
-
-    /// A screen lands in the tiles it overlaps at `TINY` scale, a missing texture shows as white, and pixels outside
-    /// every screen stay transparent.
-    #[test]
-    fn mosaic_copies_screens_into_their_tiles() {
-        let span = TILE as f64 / TINY;
-        assert_eq!(tiles_of((0.0, 0.0)).collect::<Vec<_>>(), vec![(0, 0)]);
-        assert_eq!(tiles_of((span - 10.0, 0.0)).collect::<Vec<_>>(), vec![(0, 0), (1, 0)]);
-        let (w, h) = ((FW * TINY) as u32, (FH * TINY) as u32);
-        let red = ImageData { data: Blob::from([255u8, 0, 0, 255].repeat((w * h) as usize)), format: ImageFormat::Rgba8, alpha_type: ImageAlphaType::AlphaPremultiplied, width: w, height: h };
-        let origins = [(80.0, 0.0), (span - 80.0, 0.0)];
-        let pixel = |img: &ImageData, x: u32, y: u32| img.data.data()[((y * TILE + x) * 4) as usize..][..4].to_vec();
-        let first = mosaic_tile((0, 0), &origins, |k| (k == 0).then_some(&red));
-        assert_eq!(pixel(&first, 10, 5), vec![255, 0, 0, 255]);
-        assert_eq!(pixel(&first, 9, 5), vec![0, 0, 0, 0]);
-        assert_eq!(pixel(&first, TILE - 1, 5), vec![255, 255, 255, 255]);
-        let second = mosaic_tile((1, 0), &origins, |_| None);
-        assert_eq!(pixel(&second, 0, 5), vec![255, 255, 255, 255]);
-        assert_eq!(pixel(&second, (FW * TINY) as u32, 5), vec![0, 0, 0, 0]);
-    }
 
     /// `flow` places a screen from `flow.local.json` first, then from its own `x`/`y`, else 80 px right of the
     /// screen before it, and shows the chosen variant's file.
