@@ -7,9 +7,9 @@ use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use peniko::kurbo::{Affine, Rect};
 use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -24,7 +24,11 @@ pub const TILE: u32 = 1024;
 pub const FIRST_WAIT: Duration = Duration::from_millis(500);
 pub const LATE_WAIT: Duration = Duration::from_secs(60);
 const MOSAIC_EVERY: Duration = Duration::from_millis(250);
-const FULL_CACHE: usize = 16;
+const SCALES: [f64; 4] = [TINY, QUARTER, LOD, 1.0];
+pub const BAND: u32 = 1024;
+pub const BAND_W: u32 = 4096;
+pub const BAND_PAD: u32 = 8;
+const BAND_BUDGET: usize = 256 << 20;
 const SETTLE: Duration = Duration::from_millis(150);
 const UPLOAD_BUDGET: usize = 6 << 20;
 
@@ -125,14 +129,71 @@ pub fn paint(doc: &mut HtmlDocument, size: (f64, f64)) -> Scene {
 }
 
 /// Rasterizes `scene`, a page of `size` (width, height) CSS px, on the CPU at `scale` into a premultiplied RGBA image of
-/// that size times `scale`.
+/// that size times `scale` (see [`texture_size`]).
 pub fn bake_one(scene: &Scene, size: (f64, f64), scale: f64) -> ImageData {
-    let (w, h) = ((size.0 * scale) as u32, (size.1 * scale) as u32);
+    let (w, h) = texture_size(size, scale);
+    bake_piece(scene, scale, (0, 0, w, h))
+}
+
+/// The size in pixels, (width, height), of the texture of a page of `size` (width, height) CSS px rasterized at `scale`.
+pub fn texture_size(size: (f64, f64), scale: f64) -> (u32, u32) {
+    ((size.0 * scale) as u32, (size.1 * scale) as u32)
+}
+
+/// The pieces a `w` x `h` px texture is cut into, as (x, y, width, height) in its pixels, row by row: piece (c, r) starts
+/// at (c * `BAND_W`, r * `BAND`) and spans `BAND_W` + `BAND_PAD` x `BAND` + `BAND_PAD` px, cut at the texture's edge, so
+/// each one overlaps the next on its right and below by `BAND_PAD` px.
+pub fn pieces(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+    (0..h)
+        .step_by(BAND as usize)
+        .flat_map(|y| {
+            (0..w).step_by(BAND_W as usize).map(move |x| {
+                (
+                    x,
+                    y,
+                    (BAND_W + BAND_PAD).min(w - x),
+                    (BAND + BAND_PAD).min(h - y),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The [`pieces`] of the texture of a page of `size` CSS px rasterized at `scale`, each with the box it covers on the
+/// page in CSS px.
+pub fn pieces_at(size: (f64, f64), scale: f64) -> Vec<((u32, u32, u32, u32), Rect)> {
+    let (w, h) = texture_size(size, scale);
+    pieces(w, h)
+        .into_iter()
+        .map(|p| {
+            let (x, y, pw, ph) = (p.0 as f64, p.1 as f64, p.2 as f64, p.3 as f64);
+            (
+                p,
+                Rect::new(x / scale, y / scale, (x + pw) / scale, (y + ph) / scale),
+            )
+        })
+        .collect()
+}
+
+/// Rasterizes the `piece` (x, y, width, height, in pixels) of the texture of `scene` at `scale` on the CPU into a
+/// premultiplied RGBA image of the piece's size, with the same pixels the piece has in the whole texture.
+pub fn bake_piece(scene: &Scene, scale: f64, piece: (u32, u32, u32, u32)) -> ImageData {
+    let (x, y, w, h) = piece;
     let buf = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
-        |p| scene.replay(p, Affine::scale(scale)),
+        |p| {
+            scene.replay(
+                p,
+                Affine::translate((-(x as f64), -(y as f64))) * Affine::scale(scale),
+            )
+        },
         w,
         h,
     );
+    rgba(buf, w, h)
+}
+
+/// A `w` x `h` premultiplied RGBA image of the pixels `buf`.
+fn rgba(buf: Vec<u8>, w: u32, h: u32) -> ImageData {
     ImageData {
         data: Blob::from(buf),
         format: ImageFormat::Rgba8,
@@ -142,64 +203,48 @@ pub fn bake_one(scene: &Scene, size: (f64, f64), scale: f64) -> ImageData {
     }
 }
 
+/// The `piece` (x, y, width, height, in pixels) of the RGBA `image`, copied into an image of its own.
+pub fn cut(image: &ImageData, piece: (u32, u32, u32, u32)) -> ImageData {
+    let (x, y, w, h) = piece;
+    let data = image.data.data();
+    let buf = (y..y + h)
+        .flat_map(|row| {
+            let from = ((row * image.width + x) * 4) as usize;
+            data[from..from + (w * 4) as usize].iter().copied()
+        })
+        .collect();
+    rgba(buf, w, h)
+}
+
 pub struct Baked {
     pub scene: Arc<Scene>,
     pub size: (f64, f64),
     pub tiny: ImageData,
-    pub quarter: ImageData,
-    pub lod: ImageData,
-}
-
-impl Baked {
-    /// The texture [`tier`] picks for this screen at camera `zoom`, given its full-size texture `full` when there is one.
-    pub fn texture<'a>(
-        &'a self,
-        zoom: f64,
-        full: Option<&'a ImageData>,
-    ) -> Option<(&'a ImageData, f64)> {
-        tier(
-            zoom,
-            [Some(&self.tiny), Some(&self.quarter), Some(&self.lod), full],
-        )
-    }
+    pub bands: Vec<ImageData>,
 }
 
 /// Settles `doc`, a page of `size` (width, height) CSS px, with [`settle`], records its paint with [`paint`] and
-/// rasterizes its `TINY`, `QUARTER` and `LOD` textures, returning the display list as `scene` and the textures as `tiny`,
-/// `quarter` and `lod`.
+/// rasterizes its `TINY` texture, returning the display list as `scene`, the texture as `tiny` and its [`pieces`] as
+/// `bands`.
 pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     settle(doc);
     let scene = paint(doc, size);
+    let tiny = bake_one(&scene, size, TINY);
     Baked {
-        tiny: bake_one(&scene, size, TINY),
-        quarter: bake_one(&scene, size, QUARTER),
-        lod: bake_one(&scene, size, LOD),
+        bands: pieces(tiny.width, tiny.height)
+            .into_iter()
+            .map(|p| cut(&tiny, p))
+            .collect(),
+        tiny,
         scene: Arc::new(scene),
         size,
     }
 }
 
-/// The texture to draw a screen with at camera `zoom`, with the scale it was rasterized at, from its `textures`
-/// rasterized at `TINY`, `QUARTER`, `LOD` and 1.0: none above 100%, where the display list is replayed; otherwise
-/// the smallest present one whose scale is at least `zoom`, or, when none is, the largest present one.
-pub fn tier(zoom: f64, textures: [Option<&ImageData>; 4]) -> Option<(&ImageData, f64)> {
-    if zoom > 1.0 {
-        return None;
-    }
-    let tiers: Vec<_> = textures
-        .into_iter()
-        .zip([TINY, QUARTER, LOD, 1.0])
-        .collect();
-    let wanted = tiers.iter().position(|&(_, s)| zoom <= s).unwrap_or(3);
-    tiers[wanted..]
-        .iter()
-        .find_map(|&(t, s)| t.map(|t| (t, s)))
-        .or_else(|| {
-            tiers[..wanted]
-                .iter()
-                .rev()
-                .find_map(|&(t, s)| t.map(|t| (t, s)))
-        })
+/// The index in `TINY`, `QUARTER`, `LOD`, 1.0 of the smallest scale at least `zoom`, or none above 100%, where the
+/// display list is replayed.
+pub fn tier(zoom: f64) -> Option<usize> {
+    SCALES.iter().position(|&s| zoom <= s)
 }
 
 /// The zoom to pick a screen's texture for, at camera `zoom`, when the camera has not moved for `still`: `zoom` itself,
@@ -214,36 +259,20 @@ pub fn texture_zoom(zoom: f64, still: Duration) -> f64 {
     }
 }
 
-/// Of the textures `wanted` (the one to draw) and `others` (the rest of the same screen), each with the scale it was
-/// rasterized at, the one to draw this frame given the ids in `resident` of the images already on the GPU and the
-/// bytes `spent` on uploads so far this frame: `wanted` when it is resident, when nothing has been spent yet or when it
-/// fits in what is left of `UPLOAD_BUDGET` (adding its size to `spent` and its id to `resident`); otherwise the resident
-/// one whose scale is nearest `wanted`'s (the larger on a tie), or, when none is resident, `wanted` anyway, uploaded
-/// as above. Also returns whether `wanted` was put off for a resident stand-in.
-pub fn affordable<'a>(
-    wanted: (&'a ImageData, f64),
-    others: impl IntoIterator<Item = (&'a ImageData, f64)>,
-    resident: &mut HashSet<u64>,
-    spent: &mut usize,
-) -> ((&'a ImageData, f64), bool) {
-    let (image, scale) = wanted;
+/// Whether `image` may be drawn this frame, given the ids in `resident` of the images already on the GPU and the bytes
+/// `spent` on uploads so far this frame: yes when it is resident, when nothing has been spent yet or when it fits in
+/// what is left of `UPLOAD_BUDGET`, adding its size to `spent` and its id to `resident` when it is not resident.
+pub fn affordable(image: &ImageData, resident: &mut HashSet<u64>, spent: &mut usize) -> bool {
     let size = image.data.len();
     if resident.contains(&image.data.id()) {
-        return (wanted, false);
+        return true;
     }
     if *spent > 0 && *spent + size > UPLOAD_BUDGET {
-        let far = |s: f64| ((s / scale).ln().abs(), -s);
-        let stand_in = others
-            .into_iter()
-            .filter(|(t, _)| resident.contains(&t.data.id()))
-            .min_by(|a, b| far(a.1).partial_cmp(&far(b.1)).unwrap());
-        if let Some(stand_in) = stand_in {
-            return (stand_in, true);
-        }
+        return false;
     }
     *spent += size;
     resident.insert(image.data.id());
-    (wanted, false)
+    true
 }
 
 /// The mosaic tiles, as `(column, row)`, that the screen whose box in board units is `rect` overlaps: tile `(tx, ty)`
@@ -371,15 +400,19 @@ pub fn visible(rects: &[Rect], cam: (f64, f64, f64), view_w: f64, view_h: f64) -
         .collect()
 }
 
+/// A piece of a screen's texture to draw: the image, the scale the texture was rasterized at and the pixel of the
+/// texture the image's top-left corner is.
+pub type Piece<'a> = (&'a ImageData, f64, (u32, u32));
+
 /// Draws every screen, in its box `rects[k]`, visible in a `view_w` x `view_h` view for camera `(zoom, pan_x, pan_y)`
-/// over `background` (when given): as the texture `texture(k)` returns for it together with the scale it was rasterized
-/// at, else by replaying the display list `scene(k)` returns, else, for a screen not loaded yet, as a white page.
-/// Returns how many screens were drawn.
+/// over `background` (when given): as the pieces `texture(k)` returns for it, in that order, else by replaying the
+/// display list `scene(k)` returns, else, for a screen not loaded yet, as a white page. Returns how many screens were
+/// drawn.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_board<'a>(
+pub fn draw_board<'a, I: IntoIterator<Item = Piece<'a>>>(
     painter: &mut impl PaintScene,
     rects: &[Rect],
-    texture: impl Fn(usize) -> Option<(&'a ImageData, f64)>,
+    texture: impl Fn(usize) -> I,
     scene: impl Fn(usize) -> Option<&'a Scene>,
     cam: (f64, f64, f64),
     view_w: f64,
@@ -392,15 +425,21 @@ pub fn draw_board<'a>(
     for &k in &shown {
         let r = rects[k];
         let at = Affine::translate(((r.x0 - px) * zoom, (r.y0 - py) * zoom));
-        if let Some((image, scale)) = texture(k) {
+        let mut drawn = false;
+        for (image, scale, (x, y)) in texture(k) {
             painter.draw_image(
                 ImageBrush {
                     image,
                     sampler: Default::default(),
                 },
-                at * Affine::scale(zoom / scale),
+                at * Affine::scale(zoom / scale) * Affine::translate((x as f64, y as f64)),
             );
-        } else if let Some(scene) = scene(k) {
+            drawn = true;
+        }
+        if drawn {
+            continue;
+        }
+        if let Some(scene) = scene(k) {
             scene.replay(painter, at * Affine::scale(zoom));
         } else {
             painter.fill(
@@ -557,6 +596,62 @@ pub fn spawn_loaders(
     }
 }
 
+type Key = (usize, usize, usize);
+
+struct Job {
+    key: Key,
+    scene: Arc<Scene>,
+    scale: f64,
+    piece: (u32, u32, u32, u32),
+}
+
+#[derive(Default)]
+struct Jobs {
+    queue: Vec<Job>,
+    busy: HashSet<Key>,
+    stop: bool,
+}
+
+/// Starts one thread per spare CPU core that rasterizes the pieces queued in `jobs` with [`bake_piece`], taking each
+/// from the end of the queue and keeping its key in `busy` until the engine receives it, sending each as `(key, scene,
+/// image)` to `out` and then calling `wake`. The threads wait on the condition variable while the queue is empty and
+/// stop once `stop` is set or `out` is closed.
+fn spawn_bakers(
+    jobs: Arc<(Mutex<Jobs>, Condvar)>,
+    out: Sender<(Key, Arc<Scene>, ImageData)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .saturating_sub(1)
+        .max(1);
+    for _ in 0..workers {
+        let (jobs, out, wake) = (jobs.clone(), out.clone(), wake.clone());
+        std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let mut state = jobs.0.lock().unwrap();
+                    loop {
+                        if state.stop {
+                            return;
+                        }
+                        if let Some(job) = state.queue.pop() {
+                            state.busy.insert(job.key);
+                            break job;
+                        }
+                        state = jobs.1.wait(state).unwrap();
+                    }
+                };
+                let image = bake_piece(&job.scene, job.scale, job.piece);
+                if out.send((job.key, job.scene, image)).is_err() {
+                    return;
+                }
+                wake();
+            }
+        });
+    }
+}
+
 pub struct Engine {
     rects: Vec<Rect>,
     screens: Vec<Option<Baked>>,
@@ -567,11 +662,11 @@ pub struct Engine {
     stale: HashSet<(i64, i64)>,
     mosaic_at: Instant,
     mosaic_wake: bool,
-    full: HashMap<usize, ImageData>,
-    full_order: VecDeque<usize>,
-    pending: HashSet<usize>,
-    to_baker: Sender<(usize, Arc<Scene>, (f64, f64))>,
-    from_baker: Receiver<(usize, Arc<Scene>, ImageData)>,
+    bands: HashMap<Key, (ImageData, u64)>,
+    band_bytes: usize,
+    frame: u64,
+    jobs: Arc<(Mutex<Jobs>, Condvar)>,
+    from_baker: Receiver<(Key, Arc<Scene>, ImageData)>,
     to_screens: Sender<(usize, Baked)>,
     cam: (f64, f64, f64),
     moved_at: Instant,
@@ -586,8 +681,8 @@ impl Engine {
     /// A board of the pages at `urls`, page `k` shown in the box `rects[k]` (board units, its size being the page's
     /// viewport in CSS px), with no background. Starts its loader threads ([`spawn_loaders`], on the Tokio runtime
     /// `handle`), which wait for the first [`Engine::paint`] and load the screens nearest the camera `cam` in a
-    /// `view_w` x `view_h` view first, and a thread that rasterizes full-size textures on request. `wake` is called
-    /// whenever a screen or a full-size texture is ready, so the caller can ask for a frame that shows it.
+    /// `view_w` x `view_h` view first, and the threads that rasterize texture pieces on request ([`spawn_bakers`]). `wake`
+    /// is called whenever a screen or a piece is ready, so the caller can ask for a frame that shows it.
     pub fn new(
         urls: &[Url],
         rects: Vec<Rect>,
@@ -613,18 +708,9 @@ impl Engine {
             wake.clone(),
             handle.clone(),
         );
-        let (to_baker, baker_inbox) = channel::<(usize, Arc<Scene>, (f64, f64))>();
+        let jobs = Arc::new((Mutex::new(Jobs::default()), Condvar::new()));
         let (baker_outbox, from_baker) = channel();
-        let baker_wake = wake.clone();
-        std::thread::spawn(move || {
-            for (k, scene, size) in baker_inbox {
-                let image = bake_one(&scene, size, 1.0);
-                if baker_outbox.send((k, scene, image)).is_err() {
-                    break;
-                }
-                baker_wake();
-            }
-        });
+        spawn_bakers(jobs.clone(), baker_outbox, wake.clone());
         Self {
             stale: rects.iter().flat_map(|&r| tiles_of(r)).collect(),
             screens: rects.iter().map(|_| None).collect(),
@@ -635,10 +721,10 @@ impl Engine {
             tiles: HashMap::new(),
             mosaic_at: Instant::now(),
             mosaic_wake: false,
-            full: HashMap::new(),
-            full_order: VecDeque::new(),
-            pending: HashSet::new(),
-            to_baker,
+            bands: HashMap::new(),
+            band_bytes: 0,
+            frame: 0,
+            jobs,
             from_baker,
             to_screens,
             cam,
@@ -705,56 +791,67 @@ impl Engine {
         });
     }
 
-    /// Stores the full-size textures the baker thread has finished for the current version of their screen, asks it for
-    /// each loaded screen in `shown` that has neither a texture nor a pending request, and keeps at most `FULL_CACHE`
-    /// textures (or all of `shown`, when more are visible) by dropping the least recently added ones not in `shown`.
-    fn cache_full(&mut self, shown: &[usize]) {
-        while let Ok((k, scene, image)) = self.from_baker.try_recv() {
-            self.pending.remove(&k);
-            if self.screens[k]
+    /// Drops the piece `key` from the cache, if there, forgetting that its image is on the GPU.
+    fn drop_band(&mut self, key: Key) {
+        if let Some((image, _)) = self.bands.remove(&key) {
+            self.band_bytes -= image.data.len();
+            self.resident.remove(&image.data.id());
+        }
+    }
+
+    /// Stores the pieces the bakers have finished for the current version of their screen, marking them used in `frame`.
+    fn receive_bands(&mut self) {
+        while let Ok((key, scene, image)) = self.from_baker.try_recv() {
+            self.jobs.0.lock().unwrap().busy.remove(&key);
+            if self.screens[key.0]
                 .as_ref()
                 .is_some_and(|s| Arc::ptr_eq(&s.scene, &scene))
             {
-                self.full.insert(k, image);
-                self.full_order.push_back(k);
+                self.drop_band(key);
+                self.band_bytes += image.data.len();
+                self.bands.insert(key, (image, self.frame));
             }
         }
-        for &k in shown {
-            if let Some(screen) = &self.screens[k]
-                && !self.full.contains_key(&k)
-                && self.pending.insert(k)
-            {
-                let _ = self.to_baker.send((k, screen.scene.clone(), screen.size));
-            }
+    }
+
+    /// Drops the least recently used pieces not used in the current frame until the cache holds at most `BAND_BUDGET`
+    /// bytes or only pieces of the current frame are left.
+    fn evict_bands(&mut self) {
+        if self.band_bytes <= BAND_BUDGET {
+            return;
         }
-        let cap = FULL_CACHE.max(shown.len());
-        let mut i = 0;
-        while self.full_order.len() > cap && i < self.full_order.len() {
-            let k = self.full_order[i];
-            if shown.contains(&k) {
-                i += 1;
-            } else {
-                self.full_order.remove(i);
-                if let Some(t) = self.full.remove(&k) {
-                    self.resident.remove(&t.data.id());
-                }
+        let mut old: Vec<_> = self
+            .bands
+            .iter()
+            .filter(|(_, (_, used))| *used != self.frame)
+            .map(|(&key, &(_, used))| (used, key))
+            .collect();
+        old.sort_unstable();
+        for (_, key) in old {
+            if self.band_bytes <= BAND_BUDGET {
+                break;
             }
+            self.drop_band(key);
         }
     }
 
     /// Draws one frame of the board into `painter` for camera `cam` (`(zoom, pan_x, pan_y)`, the board point at the
     /// view's top-left corner in board units) in a `view_w` x `view_h` view, over `background` when set. First passes
-    /// the camera and view on to the loaders (letting them start), and stores the screens they have finished, replacing
-    /// the earlier version and full-size texture of a screen sent again. At or below `TINY` zoom the board is drawn as
-    /// its mosaic after rebuilding the tiles that changed: all of them when there are none yet, otherwise, once
-    /// `MOSAIC_EVERY` has passed since the last rebuild finished, as many per frame as fit in `UPLOAD_BUDGET` (at least
-    /// one), calling the engine's `wake` while some are left and, for a rebuild put off, once it is due. Otherwise each
-    /// visible screen is drawn as [`draw_board`] draws it, with the texture [`Baked::texture`] picks at the zoom
-    /// [`texture_zoom`] gives for the time the camera has been still (calling `wake` once that time reaches `SETTLE`, so
-    /// a camera that stops above 100% gets a frame that replays the display lists), using the full-size textures
-    /// [`Engine::cache_full`] keeps above `LOD`, and limited by [`affordable`] to the textures already on the GPU plus
-    /// what fits in `UPLOAD_BUDGET` this frame, calling `wake` when a texture was put off so a later frame uploads it.
-    /// Returns how many screens are in view.
+    /// the camera and view on to the loaders (letting them start), stores the screens they have finished, replacing the
+    /// earlier version of a screen sent again and dropping its pieces, and stores the pieces the bakers have finished. At
+    /// or below `TINY` zoom the board is drawn as its mosaic after rebuilding the tiles that changed: all of them when
+    /// there are none yet, otherwise, once `MOSAIC_EVERY` has passed since the last rebuild finished, as many per frame as
+    /// fit in `UPLOAD_BUDGET` (at least one), calling the engine's `wake` while some are left and, for a rebuild put off,
+    /// once it is due; the bakers' queue is emptied. Above it, each visible screen is drawn as [`draw_board`] draws it at
+    /// the scale [`tier`] picks for the zoom [`texture_zoom`] gives for the time the camera has been still (calling `wake`
+    /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists):
+    /// above 100% by replaying its display list; otherwise as the [`pieces`] of its texture at that scale that meet the
+    /// view. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
+    /// missing from the cache is queued for the bakers, those in view first, unless one is baking it. Pieces within a
+    /// quarter of the view's size around it are queued and kept too. Where a piece in view is not drawn, the pieces of
+    /// the nearest scale (the larger on a tie) that are all cached and on the GPU are drawn under it, or else the screen's
+    /// `TINY` pieces. Finally the cache drops the least recently used pieces not used this frame while it holds more than
+    /// `BAND_BUDGET` bytes. Returns how many screens are in view.
     pub fn paint(
         &mut self,
         painter: &mut impl PaintScene,
@@ -762,11 +859,12 @@ impl Engine {
         view_w: f64,
         view_h: f64,
     ) -> usize {
-        let zoom = cam.0;
+        let (zoom, px, py) = cam;
         {
             let mut view = self.view.lock().unwrap();
             (view.cam, view.w, view.h, view.go) = (cam, view_w, view_h, true);
         }
+        self.frame += 1;
         while let Ok((k, screen)) = self.from_loader.try_recv() {
             if screen.size != (self.rects[k].width(), self.rects[k].height()) {
                 continue;
@@ -774,20 +872,26 @@ impl Engine {
             let old = self.screens[k].replace(screen);
             self.stale.extend(tiles_of(self.rects[k]));
             if let Some(old) = old {
-                for t in [old.tiny, old.quarter, old.lod]
-                    .iter()
-                    .chain(self.full.get(&k))
-                {
+                for t in &old.bands {
                     self.resident.remove(&t.data.id());
                 }
-                self.full.remove(&k);
-                self.full_order.retain(|&f| f != k);
+                let gone: Vec<Key> = self
+                    .bands
+                    .keys()
+                    .filter(|key| key.0 == k)
+                    .copied()
+                    .collect();
+                for key in gone {
+                    self.drop_band(key);
+                }
             } else {
                 self.loaded += 1;
             }
         }
+        self.receive_bands();
         let mut spent = 0;
         if zoom <= TINY {
+            self.jobs.0.lock().unwrap().queue.clear();
             if !self.stale.is_empty()
                 && (self.tiles.is_empty() || self.mosaic_at.elapsed() >= MOSAIC_EVERY)
             {
@@ -835,41 +939,129 @@ impl Engine {
                 wake();
             });
         }
-        if pick > LOD {
-            self.cache_full(&visible(&self.rects, cam, view_w, view_h));
-        }
-        let mut picks = HashMap::new();
+        let view = Rect::new(px, py, px + view_w / zoom, py + view_h / zoom);
+        let near = view.inflate(view.width() / 4.0, view.height() / 4.0);
+        let meets = |a: Rect, b: Rect| a.x0 <= b.x1 && a.y0 <= b.y1 && a.x1 >= b.x0 && a.y1 >= b.y0;
+        let busy = self.jobs.0.lock().unwrap().busy.clone();
+        let (mut now, mut soon) = (Vec::new(), Vec::new());
+        let mut plan = HashMap::new();
         let mut behind = false;
-        for k in visible(&self.rects, cam, view_w, view_h) {
-            let Some(screen) = &self.screens[k] else {
+        let shown = visible(&self.rects, cam, view_w, view_h);
+        for &k in &shown {
+            let (Some(screen), Some(t)) = (&self.screens[k], tier(pick)) else {
                 continue;
             };
-            let full = self.full.get(&k);
-            let Some(wanted) = screen.texture(pick, full) else {
-                continue;
-            };
-            let others = [
-                Some((&screen.tiny, TINY)),
-                Some((&screen.quarter, QUARTER)),
-                Some((&screen.lod, LOD)),
-                full.map(|f| (f, 1.0)),
-            ];
-            let (chosen, late) = affordable(
-                wanted,
-                others.into_iter().flatten(),
-                &mut self.resident,
-                &mut spent,
-            );
-            behind |= late;
-            picks.insert(k, chosen);
+            let origin = self.rects[k].origin().to_vec2();
+            let layout = |u: usize| pieces_at(screen.size, SCALES[u]);
+            let mut draw = Vec::new();
+            let mut under = Vec::new();
+            for (p, (piece, area)) in layout(t).into_iter().enumerate() {
+                let area = area + origin;
+                if !meets(area, near) {
+                    continue;
+                }
+                let key = (k, t, p);
+                let in_view = meets(area, view);
+                if let Some((image, used)) = self.bands.get_mut(&key) {
+                    *used = self.frame;
+                    if !in_view {
+                        continue;
+                    }
+                    if affordable(image, &mut self.resident, &mut spent) {
+                        draw.push((t, p, (piece.0, piece.1)));
+                        continue;
+                    }
+                    behind = true;
+                } else {
+                    if !busy.contains(&key) {
+                        let job = Job {
+                            key,
+                            scene: screen.scene.clone(),
+                            scale: SCALES[t],
+                            piece,
+                        };
+                        if in_view { &mut now } else { &mut soon }.push(job);
+                    }
+                    if !in_view {
+                        continue;
+                    }
+                }
+                let gap = area.intersect(view) - origin;
+                let mut tiers: Vec<usize> = (1..SCALES.len()).filter(|&u| u != t).collect();
+                let far = |u: &usize| ((SCALES[*u] / SCALES[t]).ln().abs(), -SCALES[*u]);
+                tiers.sort_by(|a, b| far(a).partial_cmp(&far(b)).unwrap());
+                let (bands, resident) = (&self.bands, &self.resident);
+                let stand_in = tiers.into_iter().find_map(|u| {
+                    let cover: Vec<_> = layout(u)
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, (_, a))| meets(*a, gap))
+                        .map(|(q, (piece, _))| (u, q, (piece.0, piece.1)))
+                        .collect();
+                    cover
+                        .iter()
+                        .all(|&(u, q, _)| {
+                            bands
+                                .get(&(k, u, q))
+                                .is_some_and(|(i, _)| resident.contains(&i.data.id()))
+                        })
+                        .then_some(cover)
+                });
+                let stand_in = stand_in.unwrap_or_else(|| {
+                    layout(0)
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, (_, a))| meets(*a, gap))
+                        .map(|(q, (piece, _))| (0, q, (piece.0, piece.1)))
+                        .collect()
+                });
+                for s in stand_in {
+                    if !under.contains(&s) {
+                        under.push(s);
+                    }
+                }
+            }
+            for &(u, q, _) in &under {
+                match u {
+                    0 => {
+                        let image = &screen.bands[q];
+                        if !self.resident.contains(&image.data.id()) {
+                            spent += image.data.len();
+                            self.resident.insert(image.data.id());
+                        }
+                    }
+                    _ => {
+                        if let Some((_, used)) = self.bands.get_mut(&(k, u, q)) {
+                            *used = self.frame;
+                        }
+                    }
+                }
+            }
+            under.extend(draw);
+            plan.insert(k, under);
         }
+        {
+            let mut jobs = self.jobs.0.lock().unwrap();
+            now.extend(soon);
+            now.reverse();
+            jobs.queue = now;
+        }
+        self.jobs.1.notify_all();
         if behind {
             (self.wake)();
         }
-        let screens = &self.screens;
-        let texture = |k: usize| picks.get(&k).copied();
+        let (screens, bands) = (&self.screens, &self.bands);
+        let texture = |k: usize| {
+            plan.get(&k).into_iter().flatten().map(move |&(t, p, at)| {
+                let image = match t {
+                    0 => &screens[k].as_ref().unwrap().bands[p],
+                    _ => &bands[&(k, t, p)].0,
+                };
+                (image, SCALES[t], at)
+            })
+        };
         let scene = |k: usize| screens[k].as_ref().map(|s| &*s.scene);
-        draw_board(
+        let shown = draw_board(
             painter,
             &self.rects,
             texture,
@@ -878,16 +1070,22 @@ impl Engine {
             view_w,
             view_h,
             self.background,
-        )
+        );
+        self.evict_bands();
+        shown
     }
 }
 
 impl Drop for Engine {
-    /// Tells the loader threads to stop; the baker thread stops once its inbox closes with the engine.
+    /// Tells the loader and baker threads to stop.
     fn drop(&mut self) {
         if let Ok(mut view) = self.view.lock() {
             view.stop = true;
         }
+        if let Ok(mut jobs) = self.jobs.0.lock() {
+            jobs.stop = true;
+        }
+        self.jobs.1.notify_all();
     }
 }
 
@@ -895,28 +1093,14 @@ impl Drop for Engine {
 mod tests {
     use super::*;
 
-    /// `tier` picks the smallest texture sharp enough for the zoom, falls back to the nearest one present, and
-    /// replays the display list above 100%.
+    /// `tier` picks the smallest scale sharp enough for the zoom and replays the display list above 100%.
     #[test]
-    fn tier_picks_the_smallest_sharp_texture() {
-        let img = |w| ImageData {
-            data: Blob::from(vec![0u8; 4]),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: w,
-            height: 1,
-        };
-        let (t, l, f) = (img(1), img(2), img(3));
-        let scale = |z, t, l, f| tier(z, [t, None, l, f]).map(|(_, s)| s);
-        assert_eq!(scale(0.05, Some(&t), Some(&l), Some(&f)), Some(TINY));
-        assert_eq!(scale(0.3, Some(&t), Some(&l), Some(&f)), Some(LOD));
-        assert_eq!(scale(0.8, Some(&t), Some(&l), None), Some(LOD));
-        assert_eq!(scale(0.05, None, Some(&l), None), Some(LOD));
-        assert_eq!(scale(1.5, Some(&t), Some(&l), Some(&f)), None);
-        assert_eq!(
-            tier(0.2, [Some(&t), Some(&l), Some(&f), None]).map(|(_, s)| s),
-            Some(QUARTER)
-        );
+    fn tier_picks_the_smallest_sharp_scale() {
+        assert_eq!(tier(0.05), Some(0));
+        assert_eq!(tier(0.2), Some(1));
+        assert_eq!(tier(0.3), Some(2));
+        assert_eq!(tier(0.8), Some(3));
+        assert_eq!(tier(1.5), None);
     }
 
     /// A screen lands in the tiles it overlaps at `TINY` scale, a missing texture shows as white at the screen's own size,
@@ -971,29 +1155,174 @@ mod tests {
         assert_eq!(texture_zoom(0.3, Duration::ZERO), 0.3);
     }
 
-    /// Uploads stop at `UPLOAD_BUDGET` once one has been made, a texture over budget gives way to the resident one of
-    /// nearest scale, and a screen with nothing resident is uploaded anyway.
+    /// Uploads stop at `UPLOAD_BUDGET` once one has been made, and resident images are always drawn.
     #[test]
     fn uploads_stay_within_the_frame_budget() {
-        let img = |bytes: usize| ImageData {
-            data: Blob::from(vec![0u8; bytes]),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: 1,
-            height: 1,
-        };
-        let (tiny, lod, full, other) = (img(4), img(8), img(UPLOAD_BUDGET), img(UPLOAD_BUDGET));
-        let mut resident = HashSet::from([tiny.data.id(), lod.data.id()]);
+        let img = |bytes: usize| rgba(vec![0u8; bytes], 1, 1);
+        let (small, big, other) = (img(8), img(UPLOAD_BUDGET), img(UPLOAD_BUDGET));
+        let mut resident = HashSet::from([small.data.id()]);
         let mut spent = 0;
-        let others = [(&tiny, TINY), (&lod, LOD)];
-        let (pick, late) = affordable((&full, 1.0), others, &mut resident, &mut spent);
-        assert!(std::ptr::eq(pick.0, &full) && !late);
+        assert!(affordable(&big, &mut resident, &mut spent));
         assert_eq!(spent, UPLOAD_BUDGET);
-        let (pick, late) = affordable((&other, 1.0), others, &mut resident, &mut spent);
-        assert!(std::ptr::eq(pick.0, &lod) && late);
-        let (pick, late) = affordable((&other, 1.0), [], &mut resident, &mut spent);
-        assert!(std::ptr::eq(pick.0, &other) && !late);
-        assert!(resident.contains(&other.data.id()));
+        assert!(!affordable(&other, &mut resident, &mut spent));
+        assert!(affordable(&small, &mut resident, &mut spent));
+        assert!(!resident.contains(&other.data.id()));
+    }
+
+    /// A page of diagonal stripes and circles at fractional positions, `size` CSS px, over white.
+    fn stripes(size: (f64, f64)) -> Scene {
+        let mut scene = Scene::new();
+        let aa = anyrender::AntiAliasing::Enabled;
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(0.0, 0.0, size.0, size.1),
+            aa,
+        );
+        let mut y = -size.0;
+        while y < size.1 {
+            let band = peniko::kurbo::BezPath::from_vec(vec![
+                peniko::kurbo::PathEl::MoveTo((0.0, y).into()),
+                peniko::kurbo::PathEl::LineTo((size.0, y + size.0 * 0.7).into()),
+                peniko::kurbo::PathEl::LineTo((size.0, y + size.0 * 0.7 + 13.3).into()),
+                peniko::kurbo::PathEl::LineTo((0.0, y + 13.3).into()),
+                peniko::kurbo::PathEl::ClosePath,
+            ]);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(200, 30, 60),
+                None,
+                &band,
+                aa,
+            );
+            let circle = peniko::kurbo::Circle::new((size.0 * 0.37, y + 51.7), 17.3);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8(20, 90, 200),
+                None,
+                &circle,
+                aa,
+            );
+            y += 97.1;
+        }
+        scene
+    }
+
+    /// The pieces cover a texture exactly once apart from their `BAND_PAD` overlaps, none is larger than
+    /// `BAND_W` + `BAND_PAD` x `BAND` + `BAND_PAD`, and a 1440x20000 page at 100% is cut into pieces under 8192 px.
+    #[test]
+    fn pieces_cover_the_texture() {
+        assert_eq!(
+            pieces(5000, 2100),
+            vec![
+                (0, 0, BAND_W + BAND_PAD, BAND + BAND_PAD),
+                (BAND_W, 0, 5000 - BAND_W, BAND + BAND_PAD),
+                (0, BAND, BAND_W + BAND_PAD, BAND + BAND_PAD),
+                (BAND_W, BAND, 5000 - BAND_W, BAND + BAND_PAD),
+                (0, 2 * BAND, BAND_W + BAND_PAD, 2100 - 2 * BAND),
+                (BAND_W, 2 * BAND, 5000 - BAND_W, 2100 - 2 * BAND),
+            ]
+        );
+        for &scale in &SCALES {
+            let all = pieces_at((1440.0, 20000.0), scale);
+            assert!(all.iter().all(|((_, _, w, h), _)| *w <= 8192 && *h <= 8192));
+            let bottom = all.last().unwrap().1;
+            assert!((bottom.y1 - 20000.0).abs() <= 1.0 / scale);
+        }
+    }
+
+    /// Each piece rasterized on its own has the pixels it has in the whole texture.
+    #[test]
+    fn pieces_match_the_whole_texture() {
+        let size = (300.0, 2500.0);
+        let scene = stripes(size);
+        let whole = bake_one(&scene, size, 1.0);
+        let mut worst = 0u8;
+        for piece in pieces(whole.width, whole.height) {
+            let alone = bake_piece(&scene, 1.0, piece);
+            let cut = cut(&whole, piece);
+            for (a, b) in alone.data.data().iter().zip(cut.data.data()) {
+                worst = worst.max(a.abs_diff(*b));
+            }
+        }
+        assert!(
+            worst <= 2,
+            "pieces differ from the whole texture by {worst}"
+        );
+    }
+
+    /// A view across the seams of a screen drawn from its pieces matches the same view drawn from its whole texture,
+    /// over a black background that would show through a gap, and the bottom of a 1440x20000 screen is drawn.
+    #[test]
+    fn seams_do_not_show() {
+        let render = |size: (f64, f64), scale: f64, cam: (f64, f64, f64), whole: bool| {
+            let scene = stripes(size);
+            let rects = [Rect::new(0.0, 0.0, size.0, size.1)];
+            let (w, h) = texture_size(size, scale);
+            let images: Vec<_> = if whole {
+                vec![(bake_one(&scene, size, scale), (0, 0))]
+            } else {
+                pieces(w, h)
+                    .into_iter()
+                    .map(|p| (bake_piece(&scene, scale, p), (p.0, p.1)))
+                    .collect()
+            };
+            anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+                |p| {
+                    let texture = |_| images.iter().map(|(i, at)| (i, scale, *at));
+                    draw_board(
+                        p,
+                        &rects,
+                        texture,
+                        |_| None,
+                        cam,
+                        300.0,
+                        200.0,
+                        Some(Color::BLACK),
+                    );
+                },
+                300,
+                200,
+            )
+        };
+        for (scale, zoom) in [(LOD, 0.37), (LOD, 0.9), (1.0, 1.73), (QUARTER, 0.2)] {
+            let seam = BAND as f64 / scale;
+            let cam = (zoom, 13.3, seam - 77.7 / zoom);
+            let (pieces, whole) = (
+                render((300.0, 5000.0), scale, cam, false),
+                render((300.0, 5000.0), scale, cam, true),
+            );
+            let row_diff = |y: usize| {
+                let at = y * 300 * 4..(y + 1) * 300 * 4;
+                let sum: u32 = pieces[at.clone()]
+                    .iter()
+                    .zip(&whole[at])
+                    .map(|(a, b)| a.abs_diff(*b) as u32)
+                    .sum();
+                sum as f64 / (300.0 * 4.0)
+            };
+            let worst = (0..200).map(row_diff).fold(0.0, f64::max);
+            assert!(
+                worst <= 3.0,
+                "seam at {scale} shown at {zoom} differs by {worst} per channel"
+            );
+        }
+        let buf = render(
+            (1440.0, 20000.0),
+            QUARTER,
+            (0.2, 0.0, 20000.0 - 600.0),
+            false,
+        );
+        let row = |y: usize| &buf[y * 300 * 4..(y + 1) * 300 * 4];
+        assert!(
+            row(10).chunks(4).any(|px| px[0] > 100),
+            "bottom of a 1440x20000 screen is not drawn"
+        );
+        assert!(row(190).chunks(4).all(|px| px[..3] == [0, 0, 0]));
     }
 
     /// Only the screens whose boxes meet the view are visible.

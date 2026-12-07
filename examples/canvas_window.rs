@@ -392,14 +392,13 @@ impl ApplicationHandler for Canvas {
 /// Runs `canvas_window <file.html>...`: opens a window at once showing all screens on a board drawn by Vello on
 /// the GPU straight to the window surface, while spare CPU cores load the screens nearest the view first (see
 /// [`spawn_loaders`]): a screen not loaded yet shows as a white page, and `telas carregadas` is printed with the
-/// time once all are in. Loaded screens are drawn zoomed out as their `TINY`, `QUARTER` or `LOD` textures, whichever is the
-/// smallest sharp enough (see [`board::tier`]), and at or below `TINY` all at once as the board's mosaic tiles (see
-/// [`board::mosaic_tile`]), rebuilt at most every `MOSAIC_EVERY` while screens load or move, between `LOD` and 100% as full-size textures
-/// rasterized once per visible screen on a background thread once the camera is still (showing the `LOD` texture while
-/// it moves and until the full-size one is ready)
-/// and kept for the last `FULL_CACHE` screens, and above 100% by replaying
-/// the display lists once the camera is still (while it moves, as the full-size textures magnified). New textures
-/// are uploaded within a per-frame budget, the screen keeping a texture already on the GPU meanwhile. Drag to pan, wheel to pan, Ctrl+wheel or pinch to zoom around the pointer.
+/// time once all are in. Loaded screens are drawn as [`Engine::paint`] draws them: at or below `TINY` all at once as the
+/// board's mosaic tiles, rebuilt at most every `MOSAIC_EVERY` while screens load or move; up to 100% as the bands of
+/// their `QUARTER`, `LOD` or full-size texture that meet the view, whichever scale is the smallest sharp enough,
+/// rasterized on background threads on request and kept under a memory budget (a moving camera between `LOD` and 100%
+/// shows the `LOD` bands magnified); and above 100% by replaying the display lists once the camera is still (while it
+/// moves, as the full-size bands magnified). New bands are uploaded within a per-frame budget, the screen showing bands
+/// of another scale already on the GPU, or its `TINY` bands, meanwhile. Drag to pan, wheel to pan, Ctrl+wheel or pinch to zoom around the pointer.
 /// Given a single folder holding `flow.json`, the board lays its screens out as [`flow`] places them, and
 /// draws its arrows between them, and Shift+drag on a screen moves it (its arrows and the decisions placed below it
 /// follow), storing its new position in the folder's `flow.local.json` on release.
@@ -408,7 +407,7 @@ impl ApplicationHandler for Canvas {
 /// `CANVAS_PROBE=x,y` no window opens: each file is printed with the selector of the element at CSS point
 /// `(x, y)` of its screen, or `html` when no element is there, separated by a tab.
 /// With `CANVAS_SHOT=<file.png>` no window opens: once every screen has its resources (or has waited `LATE_WAIT`),
-/// the whole board, fitted to 1600x1000 and drawn on the CPU from the textures with its arrows, is saved to that PNG file.
+/// the whole board, fitted to 1600x1000 and drawn on the CPU by replaying the screens' display lists with its arrows, is saved to that PNG file.
 /// With `CANVAS_DITHER=<n>` the first n screens show the animated dither of an agent at work.
 /// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out (with `CANVAS_ANIMATE=stress` it follows
 /// [`stress_camera`] instead, and with `CANVAS_ANIMATE=still` it keeps the camera that fits the board), redrawing as fast as the GPU allows. The fps, frame time,
@@ -469,7 +468,7 @@ fn main() {
         println!("telas carregadas: {} em {:.0} ms", screens.len(), started.elapsed().as_secs_f64() * 1000.0);
         let buf = anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
             |p| {
-                let texture = |k: usize| screens[k].as_ref().and_then(|s| s.texture(c.zoom, None));
+                let texture = |_: usize| None;
                 draw_board(p, &origins, texture, |k| screens[k].as_ref().map(|s| &*s.scene), cam, w as f64, h as f64);
                 draw_flow(p, &origins, &decisions, &edges, &edge_labels, &labels, cam, w as f64, h as f64);
             },

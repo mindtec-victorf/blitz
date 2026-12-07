@@ -487,10 +487,10 @@ pub fn save_local(folder: &Path, id: &str, (x, y): (f64, f64)) -> std::io::Resul
 /// `(zoom, pan_x, pan_y)` over the board background, as [`anyfeedback_board::draw_board`] draws them.
 /// Returns how many screens were drawn.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_board<'a>(
+pub fn draw_board<'a, I: IntoIterator<Item = anyfeedback_board::Piece<'a>>>(
     painter: &mut impl PaintScene,
     origins: &[(f64, f64)],
-    texture: impl Fn(usize) -> Option<(&'a ImageData, f64)>,
+    texture: impl Fn(usize) -> I,
     scene: impl Fn(usize) -> Option<&'a Scene>,
     cam: (f64, f64, f64),
     view_w: f64,
