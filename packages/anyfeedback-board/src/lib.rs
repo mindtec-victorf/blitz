@@ -203,10 +203,15 @@ pub fn tier(zoom: f64, textures: [Option<&ImageData>; 4]) -> Option<(&ImageData,
 }
 
 /// The zoom to pick a screen's texture for, at camera `zoom`, when the camera has not moved for `still`: `zoom` itself,
-/// except above 100% while `still` is shorter than `SETTLE`, where it is 100%, so a moving camera magnifies the
-/// full-size texture and only a settled one replays the display list.
+/// except while `still` is shorter than `SETTLE`, where it is 100% above 100% and `LOD` between `LOD` and 100%, so a
+/// moving camera magnifies the full-size texture or the `LOD` one, and only a settled one gets the full-size texture
+/// between `LOD` and 100% or replays the display list above it.
 pub fn texture_zoom(zoom: f64, still: Duration) -> f64 {
-    if still < SETTLE { zoom.min(1.0) } else { zoom }
+    match zoom {
+        _ if still >= SETTLE => zoom,
+        z if z > 1.0 => 1.0,
+        z => z.min(LOD),
+    }
 }
 
 /// Of the textures `wanted` (the one to draw) and `others` (the rest of the same screen), each with the scale it was
@@ -955,11 +960,14 @@ mod tests {
         );
     }
 
-    /// A moving camera above 100% picks textures as at 100%; a still one, or any camera at or below 100%, at its zoom.
+    /// A moving camera picks textures as at 100% above 100% and as at `LOD` between `LOD` and 100%; a still one, or
+    /// a moving one at or below `LOD`, at its zoom.
     #[test]
     fn moving_camera_magnifies_instead_of_replaying() {
         assert_eq!(texture_zoom(1.5, Duration::ZERO), 1.0);
+        assert_eq!(texture_zoom(0.8, Duration::ZERO), LOD);
         assert_eq!(texture_zoom(1.5, SETTLE), 1.5);
+        assert_eq!(texture_zoom(0.8, SETTLE), 0.8);
         assert_eq!(texture_zoom(0.3, Duration::ZERO), 0.3);
     }
 

@@ -158,7 +158,7 @@ impl Canvas {
     /// Renders one frame of the board with the current camera (fitting the whole board on the first frame) as
     /// [`Engine::paint`] draws it, with the flow and the pins over it, printing how long loading took once every screen
     /// has come in once, then, once per second, prints and shows in the window title the fps, mean frame time, the longest gap
-    /// between two frames, the 95th percentile of those gaps, how many gaps were over 20 ms, zoom and the number of screens drawn. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
+    /// between two frames, the 95th percentile of those gaps, how many gaps were over 20 ms, zoom and the number of screens drawn, and, with `animate` on, prints every gap of that second in ms on an `intervalos:` line. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
     /// down to one screen and back across the board, and the next frame is asked for at once, to measure the
     /// sustained frame rate. With a frame interval set, frames start on a steady grid of that interval, waiting for the
     /// next slot when early and starting a new grid when more than one interval behind.
@@ -231,6 +231,10 @@ impl Canvas {
         }
         let elapsed = self.since.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
+            if self.animate {
+                let list: Vec<String> = self.gaps.iter().map(|g| format!("{g:.2}")).collect();
+                println!("intervalos: {}", list.join(" "));
+            }
             self.gaps.sort_by(f64::total_cmp);
             let p95 = self.gaps.get(self.gaps.len() * 95 / 100).copied().unwrap_or(0.0);
             self.gaps.clear();
@@ -390,7 +394,8 @@ impl ApplicationHandler for Canvas {
 /// time once all are in. Loaded screens are drawn zoomed out as their `TINY`, `QUARTER` or `LOD` textures, whichever is the
 /// smallest sharp enough (see [`board::tier`]), and at or below `TINY` all at once as the board's mosaic tiles (see
 /// [`board::mosaic_tile`]), rebuilt at most every `MOSAIC_EVERY` while screens load or move, between `LOD` and 100% as full-size textures
-/// rasterized once per visible screen on a background thread (showing the `LOD` texture until it is ready)
+/// rasterized once per visible screen on a background thread once the camera is still (showing the `LOD` texture while
+/// it moves and until the full-size one is ready)
 /// and kept for the last `FULL_CACHE` screens, and above 100% by replaying
 /// the display lists once the camera is still (while it moves, as the full-size textures magnified). New textures
 /// are uploaded within a per-frame budget, the screen keeping a texture already on the GPU meanwhile. Drag to pan, wheel to pan, Ctrl+wheel or pinch to zoom around the pointer.
