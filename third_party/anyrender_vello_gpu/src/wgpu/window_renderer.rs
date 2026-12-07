@@ -485,7 +485,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
 
         render_surface
             .device()
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Poll)
             .unwrap();
 
         timer.record_time("wait");
