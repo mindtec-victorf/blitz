@@ -17,6 +17,13 @@ pub enum Renderer {
 }
 
 static RENDERER: AtomicU8 = AtomicU8::new(0);
+static GPU: AtomicBool = AtomicBool::new(false);
+
+/// Chooses whether Chrome draws the playing pages on the GPU (`true`) or on the CPU only (`false`, the default), from the
+/// next frame asked for on.
+pub fn set_chrome_gpu(gpu: bool) {
+    GPU.store(gpu, Ordering::Relaxed);
+}
 
 /// Chooses the engine that draws the pages loaded from now on: `Blitz` paints them in this process, `Chrome` asks the
 /// AnyFeedback server that serves them to have Chrome draw them, and `Servo` draws as `Blitz` does.
@@ -84,7 +91,7 @@ pub fn baked(url: &Url, size: (f64, f64)) -> Option<Baked> {
 
 /// Starts a thread that plays the page at `url` shown in box `rect` as Chrome draws it: until stopped, while
 /// [`live_piece`] finds part of it in sight for the camera and view in `view`, it asks the server's `/api/cast` for the
-/// next frame of that part at the scale [`live_piece`] gives once that part and scale have held for `SETTLE` (the server waits up to a quarter second for a frame), keeping the last frame meanwhile, stores
+/// next frame of that part at the scale [`live_piece`] gives once that part and scale have held for `SETTLE` (the server waits up to a quarter second for a frame), keeping the last frame meanwhile, drawn on the GPU or the CPU as [`set_chrome_gpu`] last chose, stores
 /// each frame it gets as the latest and calls `wake`; with nothing in sight it checks again every 16 ms, and after a
 /// failed request it waits 250 ms. Must be given the Tokio runtime `handle` to run requests on.
 pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn() + Send + Sync>, handle: tokio::runtime::Handle) -> Live {
@@ -113,13 +120,14 @@ pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn
             }
             let (x, y, pw, ph) = piece;
             let q = format!(
-                "{origin}/api/cast?src={src}&w={}&h={}&x={}&y={}&cw={}&ch={}&scale={scale}&since={seq}",
+                "{origin}/api/cast?src={src}&w={}&h={}&x={}&y={}&cw={}&ch={}&scale={scale}&since={seq}&gpu={}",
                 rect.width() as u32,
                 rect.height() as u32,
                 x as f64 / scale,
                 y as f64 / scale,
                 pw as f64 / scale,
-                ph as f64 / scale
+                ph as f64 / scale,
+                GPU.load(Ordering::Relaxed) as u8
             );
             match get(&q, "x-seq") {
                 Some((200, n, bytes)) => {

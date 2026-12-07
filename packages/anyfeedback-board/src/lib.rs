@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
-pub use chrome::{Renderer, renderer, set_renderer};
+pub use chrome::{Renderer, renderer, set_chrome_gpu, set_renderer};
 pub use {anyrender, blitz_dom, peniko, url};
 
 pub mod chrome;
