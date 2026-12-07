@@ -96,6 +96,7 @@ struct Canvas {
     modifiers: ModifiersState,
     animate: bool,
     stress: bool,
+    still: bool,
     dither: Option<(anyfeedback_board::dither::Dither, usize)>,
     frames: u32,
     frame_ms: f64,
@@ -158,7 +159,7 @@ impl Canvas {
     /// Renders one frame of the board with the current camera (fitting the whole board on the first frame) as
     /// [`Engine::paint`] draws it, with the flow and the pins over it, printing how long loading took once every screen
     /// has come in once, then, once per second, prints and shows in the window title the fps, mean frame time, the longest gap
-    /// between two frames, the 95th percentile of those gaps, how many gaps were over 20 ms, zoom and the number of screens drawn, and, with `animate` on, prints every gap of that second in ms on an `intervalos:` line. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
+    /// between two frames, the 95th percentile of those gaps, how many gaps were over 20 ms, zoom and the number of screens drawn, and, with `animate` on, prints every gap of that second in ms on an `intervalos:` line. With `animate` on (and `still` off), the camera follows a `SWEEP_SECS` sweep from the whole board
     /// down to one screen and back across the board, and the next frame is asked for at once, to measure the
     /// sustained frame rate. With a frame interval set, frames start on a steady grid of that interval, waiting for the
     /// next slot when early and starting a new grid when more than one interval behind.
@@ -179,7 +180,7 @@ impl Canvas {
             let (bw, bh) = board_size(&self.origins, &self.decisions.iter().map(|(r, _)| *r).collect::<Vec<_>>());
             Camera::fit(bw, bh, w, h)
         });
-        if self.animate {
+        if self.animate && !self.still {
             let (bw, bh) = board_size(&self.origins, &self.decisions.iter().map(|(r, _)| *r).collect::<Vec<_>>());
             let secs = self.started.elapsed().as_secs_f64();
             (camera.zoom, camera.x, camera.y) =
@@ -410,7 +411,7 @@ impl ApplicationHandler for Canvas {
 /// the whole board, fitted to 1600x1000 and drawn on the CPU from the textures with its arrows, is saved to that PNG file.
 /// With `CANVAS_DITHER=<n>` the first n screens show the animated dither of an agent at work.
 /// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out (with `CANVAS_ANIMATE=stress` it follows
-/// [`stress_camera`] instead), redrawing as fast as the GPU allows. The fps, frame time,
+/// [`stress_camera`] instead, and with `CANVAS_ANIMATE=still` it keeps the camera that fits the board), redrawing as fast as the GPU allows. The fps, frame time,
 /// zoom and screens drawn are printed and shown in the title once per second. With `BLITZ_MAX_FPS=<n>` frames start
 /// at most n times per second. A `primeiro quadro` line is printed once the
 /// first frame is drawn. The wgpu backend and adapter
@@ -506,8 +507,9 @@ fn main() {
         pointer: PhysicalPosition::new(0.0, 0.0),
         dragging: false,
         modifiers: ModifiersState::empty(),
-        animate: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "1" || v == "stress"),
+        animate: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "1" || v == "stress" || v == "still"),
         stress: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "stress"),
+        still: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "still"),
         dither: std::env::var("CANVAS_DITHER").ok().and_then(|v| v.parse().ok()).map(|n| (anyfeedback_board::dither::Dither::new(anyfeedback_board::dither::Style::Scan), n)),
         frames: 0,
         frame_ms: 0.0,
