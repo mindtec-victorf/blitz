@@ -110,6 +110,8 @@ pub struct View<Rend: WindowRenderer> {
     pub active_events: Arc<AtomicRefCell<Vec<BlitzPointerEvent>>>,
     pointer_ids: PointerIds,
     pub animation_timer: Option<Instant>,
+    frame_interval: Option<std::time::Duration>,
+    last_frame: Option<Instant>,
     pub is_visible: bool,
     pub safe_area_insets: PhysicalInsets<u32>,
 
@@ -133,6 +135,19 @@ pub struct View<Rend: WindowRenderer> {
     // See https://github.com/rust-windowing/winit/issues/3406
     #[cfg(target_os = "ios")]
     pub ios_request_redraw: std::cell::Cell<bool>,
+}
+
+/// The shortest time between the starts of two frames: one second divided by the `BLITZ_MAX_FPS` environment variable
+/// when it holds a positive number, `None` (frames as fast as they are asked for) otherwise. [`View::redraw`] starts the
+/// frames of a continuous run on a steady grid of this interval, waiting for the next slot when it is early and starting
+/// a new grid when it fell more than one interval behind, so the window runs at that rate at most and, when the frames
+/// cost less than the interval, at exactly that rate on average.
+fn frame_interval_from_env() -> Option<std::time::Duration> {
+    std::env::var("BLITZ_MAX_FPS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|fps| *fps > 0.0)
+        .map(|fps| std::time::Duration::from_secs_f64(1.0 / fps))
 }
 
 impl<Rend: WindowRenderer> Drop for View<Rend> {
@@ -221,6 +236,8 @@ impl<Rend: WindowRenderer> View<Rend> {
             renderer: config.renderer,
             waker: None,
             animation_timer: None,
+            frame_interval: frame_interval_from_env(),
+            last_frame: None,
             keyboard_modifiers: Default::default(),
             incoming_drag: None,
             proxy: proxy.clone(),
@@ -424,6 +441,16 @@ impl<Rend: WindowRenderer> View<Rend> {
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.refresh_safe_area();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(interval) = self.frame_interval {
+            let now = Instant::now();
+            let due = self.last_frame.map(|last| last + interval).filter(|due| *due + interval > now).unwrap_or(now);
+            if now < due {
+                std::thread::sleep(due - now);
+            }
+            self.last_frame = Some(due);
+        }
 
         let animation_time = self.current_animation_time();
         let is_visible = self.is_visible;

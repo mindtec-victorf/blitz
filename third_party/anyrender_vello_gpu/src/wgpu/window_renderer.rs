@@ -299,7 +299,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     formats: vec![DEFAULT_TEXTURE_FORMAT],
                     width,
                     height,
-                    present_mode: PresentMode::AutoVsync,
+                    present_mode: present_mode_from_env(),
                     desired_maximum_frame_latency,
                     alpha_mode: composite_alpha_mode,
                     view_formats: vec![],
@@ -493,5 +493,16 @@ impl WindowRenderer for VelloGpuWindowRenderer {
 
         // Empty the Vello scene (memory optimisation)
         self.scene.reset();
+    }
+}
+
+/// The present mode of the window surface: `Immediate` or `Mailbox` when the `BLITZ_PRESENT_MODE` environment variable
+/// is `immediate` or `mailbox` (frames are shown without waiting for the display, to measure raw frame times), and
+/// `AutoVsync` (frames follow the display's refresh) otherwise.
+fn present_mode_from_env() -> PresentMode {
+    match std::env::var("BLITZ_PRESENT_MODE").as_deref() {
+        Ok("immediate") => PresentMode::AutoNoVsync,
+        Ok("mailbox") => PresentMode::Mailbox,
+        _ => PresentMode::AutoVsync,
     }
 }
