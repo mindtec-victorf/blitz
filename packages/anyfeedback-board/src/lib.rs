@@ -29,6 +29,7 @@ pub const BAND: u32 = 1024;
 pub const BAND_W: u32 = 4096;
 pub const BAND_PAD: u32 = 8;
 const BAND_BUDGET: usize = 256 << 20;
+const BAKERS: usize = 2;
 const SETTLE: Duration = Duration::from_millis(150);
 const UPLOAD_BUDGET: usize = 6 << 20;
 
@@ -748,7 +749,7 @@ struct Jobs {
     stop: bool,
 }
 
-/// Starts one thread per spare CPU core that rasterizes the pieces queued in `jobs` with [`bake_piece`], taking each
+/// Starts `BAKERS` threads that rasterize the pieces queued in `jobs` with [`bake_piece`], taking each
 /// from the end of the queue and keeping its key in `busy` until the engine receives it, sending each as `(key, scene,
 /// image)` to `out` and then calling `wake`. The threads wait on the condition variable while the queue is empty and
 /// stop once `stop` is set or `out` is closed.
@@ -757,11 +758,7 @@ fn spawn_bakers(
     out: Sender<(Key, Arc<Scene>, ImageData)>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .saturating_sub(1)
-        .max(1);
-    for _ in 0..workers {
+    for _ in 0..BAKERS {
         let (jobs, out, wake) = (jobs.clone(), out.clone(), wake.clone());
         std::thread::spawn(move || {
             loop {
