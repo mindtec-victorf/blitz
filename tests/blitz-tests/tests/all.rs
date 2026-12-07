@@ -72,6 +72,7 @@ mod paint_tree_bench;
 mod paint_tree_incremental;
 mod physical_cssom_size;
 mod pointer_capture;
+mod menu_over_scrim;
 mod pointer_events;
 mod pointer_focus;
 mod pointer_leave;
