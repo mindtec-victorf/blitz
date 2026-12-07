@@ -212,6 +212,12 @@ impl ApplicationHandler for DioxusNativeApplication {
 
         if let Some(config) = self.pending_window.take() {
             let mut window = View::init(config, event_loop, &self.inner.proxy);
+            #[cfg(all(
+                feature = "vello-gpu",
+                not(target_arch = "wasm32"),
+                not(any(feature = "vello", feature = "vello-cpu-base", feature = "skia", feature = "skia-raster-base"))
+            ))]
+            window.set_retained(|r| r as &mut dyn blitz_shell::RetainedRender);
             let winit_window = Arc::clone(&window.window);
             let renderer = window.renderer.clone();
             let window_id = window.window_id();

@@ -61,6 +61,7 @@ impl BaseDocument {
         }
 
         self.resolve_scroll_animation();
+        self.apply_paint_transforms();
 
         // Drop scrollbar-activity entries whose fade-out has finished (also
         // sheds entries for removed nodes).
@@ -201,7 +202,11 @@ impl BaseDocument {
             return transform.transform_rect_bbox(overflow);
         }
 
-        let transform = self.nodes[node_id].set_transform(scale as f32);
+        let css = self.nodes[node_id].set_transform(scale as f32);
+        let transform = self.with_paint_transform(node_id, css, scale);
+        if transform != css {
+            *self.nodes[node_id].transform_mut() = transform.map(Box::new);
+        }
 
         let w = self.nodes[node_id].final_layout().size.width as f64 * scale;
         let h = self.nodes[node_id].final_layout().size.height as f64 * scale;

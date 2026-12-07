@@ -394,6 +394,11 @@ pub struct BaseDocument {
     pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
     /// Whether the DOM or focus changed since the accessibility tree was last pushed
     pub(crate) has_changes: bool,
+    pub(crate) paint_dirty: bool,
+    pub(crate) paint_print: u64,
+    pub(crate) own_damaged: Vec<NodeId>,
+    pub(crate) paint_transforms: Rc<RefCell<HashMap<NodeId, kurbo::Affine>>>,
+    pub(crate) applied_paint_transforms: HashMap<NodeId, kurbo::Affine>,
     /// Set of changed nodes for updating the accessibility tree
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
 
@@ -583,6 +588,11 @@ impl BaseDocument {
             pending_resource_deallocations: Vec::new(),
 
             has_changes: false,
+            paint_dirty: true,
+            paint_print: 0,
+            own_damaged: Vec::new(),
+            paint_transforms: Rc::default(),
+            applied_paint_transforms: HashMap::new(),
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
@@ -1142,6 +1152,8 @@ impl BaseDocument {
     /// it so that stale NodeIds are never dereferenced after the slot is freed.
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
+        self.paint_transforms.borrow_mut().remove(&node_id);
+        self.applied_paint_transforms.remove(&node_id);
         self.nodes.remove(node_id)
     }
 
@@ -1544,6 +1556,7 @@ impl BaseDocument {
     }
 
     pub fn handle_message(&mut self, msg: DocumentEvent) {
+        self.paint_dirty = true;
         match msg {
             DocumentEvent::ResourceLoad(resource) => self.load_resource(resource),
             DocumentEvent::NavigateIframe { node_id, url } => self.navigate_iframe(node_id, url),
@@ -2566,6 +2579,7 @@ impl BaseDocument {
         if changes.is_empty() {
             return;
         }
+        self.paint_dirty = true;
 
         let media_data = make_media_data(&self.viewport, self.media_type.clone());
         let device = self.stylist.device_mut();
@@ -2762,6 +2776,172 @@ impl BaseDocument {
 
     pub fn viewport_scroll(&self) -> crate::Point<f64> {
         self.nodes.viewport_scroll()
+    }
+
+    /// Returns whether anything paint draws may have changed since the previous call in a way that
+    /// [`Self::take_own_damaged`] does not report, and resets that state: a loaded resource, a device change (viewport
+    /// size, scale, color scheme), an active scroll animation, fading scrollbars, a `<canvas>` or a sub-document, or a
+    /// change of any scroll offset, the text selection, the focused node, the hovered scrollbar or the selection drag
+    /// state.
+    pub fn take_paint_dirty(&mut self) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let scroll = self.viewport_scroll();
+        (scroll.x.to_bits(), scroll.y.to_bits()).hash(&mut h);
+        for (id, node) in self.nodes.iter() {
+            let offset = node.try_layout_data().map_or(crate::Point::ZERO, |l| l.scroll_offset);
+            if offset != crate::Point::ZERO {
+                (id, offset.x.to_bits(), offset.y.to_bits()).hash(&mut h);
+            }
+            if let Some(el) = node.element_data() {
+                if let Some(input) = el.text_input_data() {
+                    (id, input.scroll_offset.to_bits()).hash(&mut h);
+                }
+            }
+        }
+        format!(
+            "{:?}{:?}{:?}{:?}",
+            self.text_selection, self.focus_node_id, self.hovered_scrollbar, self.drag_mode
+        )
+        .hash(&mut h);
+        let print = h.finish();
+        let dirty = std::mem::replace(&mut self.paint_dirty, false)
+            | (print != std::mem::replace(&mut self.paint_print, print))
+            | self.has_canvas
+            | !self.sub_document_nodes.is_empty()
+            | (self.scroll_animation != ScrollAnimationState::None)
+            | self.scrollbars_animating();
+        dirty
+    }
+
+    /// One line naming why the document asks for frames on its own (CSS animations or transitions with the nodes that
+    /// run them, scroll animation, fading scrollbars, `<canvas>`, animating sub-documents, custom widgets asking for a
+    /// redraw), or `idle` when nothing does.
+    pub fn animation_report(&self) -> String {
+        let mut out = Vec::new();
+        if self.has_active_animations {
+            let sets = self.animations.sets.read();
+            let names: Vec<String> = sets
+                .iter()
+                .filter(|(_, set)| set.needs_animation_ticks())
+                .map(|(key, _)| self.node_label(NodeId::from_u64(key.node.id() as u64)))
+                .collect();
+            out.push(format!("css {} [{}]", names.len(), names.join(" ")));
+        }
+        if self.scroll_animation != ScrollAnimationState::None {
+            out.push("rolagem".into());
+        }
+        if self.scrollbars_animating() {
+            out.push("barras".into());
+        }
+        if self.has_canvas {
+            out.push("canvas".into());
+        }
+        if self.subdoc_is_animating {
+            out.push("subdocumento".into());
+        }
+        #[cfg(feature = "custom-widget")]
+        if self.custom_widget_nodes.iter().any(|&id| {
+            self.nodes[id].element_data().and_then(|el| el.custom_widget_data()).is_some_and(|d| d.widget.requires_redraw())
+        }) {
+            out.push("widget".into());
+        }
+        if out.is_empty() { "idle".into() } else { out.join(", ") }
+    }
+
+    /// `tag.class` of node `id` (`#id` when it is not an element), for diagnostics.
+    pub fn node_label(&self, id: NodeId) -> String {
+        match self.nodes.get(id).and_then(|n| n.element_data()) {
+            Some(el) => {
+                let class = el.attr(local_name!("class")).unwrap_or("");
+                format!("{}.{}", el.name.local, class.replace(' ', "."))
+            }
+            None => format!("{id:?}"),
+        }
+    }
+
+    /// A handle that sets the paint transform of `node_id`: an extra 2D transform, in CSS pixels about the top-left corner
+    /// of the element's border box, applied outside its CSS `transform` wherever that transform counts (painting, hit
+    /// testing, client rects). Setting it changes no style, layout or DOM state: the next resolve applies it to the node
+    /// alone and reports the node through [`Self::take_own_damaged`], so only that node's paint is redone. The scrollable
+    /// overflow of its ancestors keeps the value of the last full transform pass. The handle can be kept and used while
+    /// the document is borrowed; the transform ends when the node is removed.
+    pub fn paint_transform(&self, node_id: NodeId) -> PaintTransform {
+        PaintTransform { map: self.paint_transforms.clone(), node_id }
+    }
+
+    /// Applies the paint transforms set through [`Self::paint_transform`] that changed since the last call: each node
+    /// still in the document gets its CSS transform followed by the paint transform (in device pixels) as its transform
+    /// and is reported as damaged for painting; transforms of removed nodes are dropped.
+    pub(crate) fn apply_paint_transforms(&mut self) {
+        let wanted: Vec<(NodeId, kurbo::Affine)> = self
+            .paint_transforms
+            .borrow()
+            .iter()
+            .filter(|(id, t)| self.applied_paint_transforms.get(id) != Some(t))
+            .map(|(id, t)| (*id, *t))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let scale = self.viewport.scale_f64();
+        for (id, t) in wanted {
+            if !self.nodes.contains_key(id) {
+                self.paint_transforms.borrow_mut().remove(&id);
+                continue;
+            }
+            self.applied_paint_transforms.insert(id, t);
+            let css = self.nodes[id].set_transform(scale as f32);
+            *self.nodes[id].transform_mut() = Some(Box::new(self.with_paint_transform(id, css, scale).unwrap_or_default()));
+            self.own_damaged.push(id);
+        }
+        self.nodes.bump_geometry_generation();
+    }
+
+    /// The device-pixel transform of `node_id` given its CSS transform `css` at device `scale`: `css` followed by the
+    /// node's applied paint transform (see [`Self::paint_transform`]), or `css` when it has none.
+    pub(crate) fn with_paint_transform(&self, node_id: NodeId, css: Option<kurbo::Affine>, scale: f64) -> Option<kurbo::Affine> {
+        let Some(p) = self.applied_paint_transforms.get(&node_id) else {
+            return css;
+        };
+        let [a, b, c, d, e, f] = p.as_coeffs();
+        Some(kurbo::Affine::new([a, b, c, d, e * scale, f * scale]) * css.unwrap_or_default())
+    }
+
+    /// The nodes whose own style or content changed (restyle damage, DOM mutation) in the resolves since the previous
+    /// call, in the order the damage passes met them, possibly repeated; the list is emptied.
+    pub fn take_own_damaged(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.own_damaged)
+    }
+
+    /// The element to repaint when `node_id` changes, so that painting it alone paints every descendant of `node_id`
+    /// exactly as painting the whole document would: the nearest element at or above `node_id` that establishes a
+    /// stacking context, or the outermost ancestor of that element which groups its content for opacity, a filter, a
+    /// clip path, a mask or a blend mode when there is one. `None` when that would be the root element or `<body>` (or
+    /// there is no such element).
+    pub fn stacking_root(&self, node_id: NodeId) -> Option<NodeId> {
+        let root = self.try_root_element().map(|n| n.id);
+        let mut found = None;
+        let mut id = Some(node_id);
+        while let Some(current) = id {
+            let node = self.nodes.get(current)?;
+            let top = Some(current) == root || node.data.is_element_with_tag_name(&local_name!("body"));
+            let groups = node.applies_atomic_paint_effect()
+                || node.primary_styles().is_some_and(|s| {
+                    s.get_effects().mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+                });
+            if found.is_none() && node.stacking_context.is_some() || found.is_some() && groups {
+                if top {
+                    return None;
+                }
+                found = Some(current);
+            }
+            if top {
+                break;
+            }
+            id = node.parent;
+        }
+        found
     }
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
@@ -4252,5 +4432,19 @@ mod change_tracking_tests {
         doc.clear_changes();
         doc.clear_focus();
         assert!(doc.has_changes());
+    }
+}
+
+#[derive(Clone)]
+pub struct PaintTransform {
+    map: Rc<RefCell<HashMap<NodeId, kurbo::Affine>>>,
+    node_id: NodeId,
+}
+
+impl PaintTransform {
+    /// Sets the node's paint transform to `transform` (see [`BaseDocument::paint_transform`]); it takes effect at the next
+    /// resolve, and setting the value it already has changes nothing. The caller asks for the redraw.
+    pub fn set(&self, transform: kurbo::Affine) {
+        self.map.borrow_mut().insert(self.node_id, transform);
     }
 }

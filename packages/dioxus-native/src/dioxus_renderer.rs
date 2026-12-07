@@ -185,3 +185,15 @@ impl WindowRenderer for DioxusNativeWindowRenderer {
         self.inner.borrow_mut().render(draw_fn)
     }
 }
+
+#[cfg(all(
+    feature = "vello-gpu",
+    not(target_arch = "wasm32"),
+    not(any(feature = "vello", feature = "vello-cpu-base", feature = "skia", feature = "skia-raster-base"))
+))]
+impl blitz_shell::RetainedRender for DioxusNativeWindowRenderer {
+    /// Forwards to [`InnerRenderer::render_retained`].
+    fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[anyrender::Scene]) {
+        self.inner.borrow_mut().render_retained(statics, statics_changed, pieces)
+    }
+}

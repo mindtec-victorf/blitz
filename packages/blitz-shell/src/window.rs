@@ -135,6 +135,39 @@ pub struct View<Rend: WindowRenderer> {
     // See https://github.com/rust-windowing/winit/issues/3406
     #[cfg(target_os = "ios")]
     pub ios_request_redraw: std::cell::Cell<bool>,
+
+    retained: Option<fn(&mut Rend) -> &mut dyn RetainedRender>,
+    ui_layers: Option<blitz_paint::UiLayers>,
+    ui_dirty: bool,
+    live: std::collections::HashMap<blitz_dom::NodeId, Instant>,
+    trace: Option<FrameTrace>,
+}
+
+pub trait RetainedRender {
+    /// Draws a frame from the recorded scenes `statics[0]`, `pieces[0]`, `statics[1]`, `pieces[1]`, ... in that order,
+    /// keeping the rasterized static scenes between frames and rasterizing them again only when `statics_changed` is
+    /// true (or the window size or the number of static scenes changed).
+    fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[anyrender::Scene]);
+}
+
+#[derive(Default)]
+struct FrameTrace {
+    since: Option<Instant>,
+    frames: u32,
+    ui_frames: u32,
+    polls: u32,
+    events: u32,
+    animating: u32,
+    paint_ms: f64,
+    damaged: std::collections::HashMap<String, u32>,
+    why: [u32; 4],
+    pieces_ms: f64,
+    resolve_ms: f64,
+}
+
+/// Whether the environment variable `name` is `1`.
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1")
 }
 
 /// The shortest time between the starts of two frames: one second divided by the `BLITZ_MAX_FPS` environment variable
@@ -261,6 +294,27 @@ impl<Rend: WindowRenderer> View<Rend> {
 
             #[cfg(target_os = "ios")]
             ios_request_redraw: std::cell::Cell::new(false),
+
+            retained: None,
+            ui_layers: None,
+            ui_dirty: true,
+            live: Default::default(),
+            trace: env_on("BLITZ_FRAME_TRACE").then(FrameTrace::default),
+        }
+    }
+
+    /// Lets [`Self::redraw`] keep the painted document between frames through `retained`, which gives the renderer as
+    /// a [`RetainedRender`]. The document is recorded split into static scenes, kept rasterized by the renderer, and
+    /// pieces painted again every frame: its custom widgets and its live nodes. When a node's own style or content
+    /// changes, the nearest element at or above it that establishes a stacking context becomes live (unless that is the
+    /// root element or `<body>`, which counts as a static change) and stays live until 3 s pass without such a change
+    /// below it; a live node inside another live node is painted with the outer one. A change in the set of live nodes
+    /// that are not inside another live node records the document again, as do a static change, a loaded resource, a device, scroll, selection, focus or hover change, a window event
+    /// other than pointer moves and wheel turns, or a document that cannot be split records the document again too.
+    /// Off when `BLITZ_UI_CACHE` is `0`.
+    pub fn set_retained(&mut self, retained: fn(&mut Rend) -> &mut dyn RetainedRender) {
+        if std::env::var("BLITZ_UI_CACHE").as_deref() != Ok("0") {
+            self.retained = Some(retained);
         }
     }
 
@@ -402,6 +456,7 @@ impl<Rend: WindowRenderer> View<Rend> {
 
     pub fn suspend(&mut self) {
         self.waker = None;
+        self.ui_layers = None;
         self.renderer.suspend();
 
         #[cfg(feature = "custom-widget")]
@@ -412,6 +467,9 @@ impl<Rend: WindowRenderer> View<Rend> {
         if let Some(waker) = &self.waker {
             let cx = std::task::Context::from_waker(waker);
             if self.doc.poll(Some(cx)) {
+                if let Some(t) = &mut self.trace {
+                    t.polls += 1;
+                }
                 self.request_redraw();
                 return true;
             }
@@ -452,6 +510,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             self.last_frame = Some(due);
         }
 
+        let frame_start = Instant::now();
         let animation_time = self.current_animation_time();
         let is_visible = self.is_visible;
 
@@ -474,24 +533,142 @@ impl<Rend: WindowRenderer> View<Rend> {
 
         // Push the accessibility tree after resolve so that it reflects the current
         // DOM, styles, layout and focus.
+        let paint_dirty = !is_blocked && inner.take_paint_dirty();
+        let damaged = inner.take_own_damaged();
+        let now = Instant::now();
+        let mut relive = false;
+        if self.retained.is_some() {
+            let outer = |live: &std::collections::HashMap<blitz_dom::NodeId, Instant>| {
+                let mut ids: Vec<blitz_dom::NodeId> = live
+                    .keys()
+                    .copied()
+                    .filter(|&id| {
+                        let mut at = inner.get_node(id).and_then(|n| n.parent);
+                        while let Some(current) = at {
+                            if live.contains_key(&current) {
+                                return false;
+                            }
+                            at = inner.get_node(current).and_then(|n| n.parent);
+                        }
+                        true
+                    })
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let before = outer(&self.live);
+            for &id in &damaged {
+                match inner.stacking_root(id) {
+                    Some(root) => {
+                        self.live.insert(root, now);
+                    }
+                    None => relive = true,
+                }
+            }
+            self.live.retain(|id, seen| {
+                inner.get_node(*id).is_some() && now - *seen < std::time::Duration::from_secs(3)
+            });
+            relive |= outer(&self.live) != before;
+        }
+
         if !is_blocked && inner.has_changes() {
             #[cfg(feature = "accessibility")]
             self.accessibility.update_tree(&inner);
             inner.clear_changes();
         }
 
+        let started = Instant::now();
+        let mut ui_painted = false;
         if !is_blocked && is_visible {
-            self.renderer.render(|scene| {
-                paint_scene(
-                    scene,
-                    &mut inner,
-                    scale,
-                    width,
-                    height,
-                    insets.left,
-                    insets.top,
-                )
-            });
+            let ui_dirty = std::mem::take(&mut self.ui_dirty);
+            let ui_changed = paint_dirty || relive || ui_dirty || self.ui_layers.is_none();
+            if let Some(t) = &mut self.trace {
+                t.why[0] += paint_dirty as u32;
+                t.why[1] += relive as u32;
+                t.why[2] += ui_dirty as u32;
+                t.why[3] += self.ui_layers.is_none() as u32;
+            }
+            if ui_changed {
+                ui_painted = true;
+                let live = self.live.keys().copied().collect();
+                self.ui_layers = self.retained.and_then(|_| {
+                    blitz_paint::record_layers(&mut inner, scale, width, height, insets.left, insets.top, &live)
+                });
+            }
+            match (self.retained, &self.ui_layers) {
+                (Some(retained), Some(layers)) => {
+                    let pieces = blitz_paint::paint_pieces(
+                        &mut inner,
+                        &mut self.renderer,
+                        layers,
+                        scale,
+                        width,
+                        height,
+                        insets.left,
+                        insets.top,
+                    );
+                    let statics: Vec<&anyrender::Scene> = layers.statics.iter().collect();
+                    let painted = Instant::now();
+                    retained(&mut self.renderer).render_retained(&statics, ui_changed, &pieces);
+                    if let Some(t) = &mut self.trace {
+                        t.pieces_ms += (painted - started).as_secs_f64() * 1000.0;
+                    }
+                }
+                _ => {
+                    ui_painted = true;
+                    self.renderer.render(|scene| {
+                        paint_scene(
+                            scene,
+                            &mut inner,
+                            scale,
+                            width,
+                            height,
+                            insets.left,
+                            insets.top,
+                        )
+                    });
+                }
+            }
+        }
+
+        if let Some(t) = &mut self.trace {
+            let now = Instant::now();
+            t.frames += 1;
+            t.ui_frames += ui_painted as u32;
+            t.animating += is_animating as u32;
+            t.paint_ms += (now - started).as_secs_f64() * 1000.0;
+            t.resolve_ms += (started - frame_start).as_secs_f64() * 1000.0;
+            for &id in &damaged {
+                let root = inner.stacking_root(id).map(|r| inner.node_label(r)).unwrap_or_default();
+                *t.damaged.entry(format!("{}>{root}", inner.node_label(id))).or_default() += 1;
+            }
+            let since = *t.since.get_or_insert(now);
+            if now - since >= std::time::Duration::from_secs(1) {
+                let mut damaged: Vec<_> = t.damaged.drain().collect();
+                damaged.sort_by(|a, b| b.1.cmp(&a.1));
+                let damaged: Vec<String> = damaged.iter().take(8).map(|(k, n)| format!("{k} x{n}")).collect();
+                let live: Vec<String> = self.live.keys().map(|&id| inner.node_label(id)).collect();
+                println!(
+                    "quadros: {} em {:.1} s, documento gravado em {} (pintura {} vivos {} eventos {} sem gravação {}), resolve {:.2} peças {:.2} pintura {:.2} ms/quadro, pedidos: vdom {}, eventos {}, animação {}; anima: {}; vivos: [{}]; dano: {}",
+                    t.frames,
+                    (now - since).as_secs_f64(),
+                    t.ui_frames,
+                    t.why[0],
+                    t.why[1],
+                    t.why[2],
+                    t.why[3],
+                    t.resolve_ms / t.frames as f64,
+                    t.pieces_ms / t.frames as f64,
+                    t.paint_ms / t.frames as f64,
+                    t.polls,
+                    t.events,
+                    t.animating,
+                    inner.animation_report(),
+                    live.join(" "),
+                    damaged.join(", "),
+                );
+                *t = FrameTrace { since: Some(now), ..Default::default() };
+            }
         }
 
         drop(inner);
@@ -672,6 +849,17 @@ impl<Rend: WindowRenderer> View<Rend> {
         #[cfg(feature = "accessibility")]
         self.accessibility
             .process_window_event(&*self.window, &event);
+
+        let moves = matches!(
+            event,
+            WindowEvent::RedrawRequested | WindowEvent::PointerMoved { .. } | WindowEvent::MouseWheel { .. }
+        );
+        if !moves {
+            self.ui_dirty = true;
+        }
+        if let Some(t) = &mut self.trace {
+            t.events += !matches!(event, WindowEvent::RedrawRequested) as u32;
+        }
 
         match event {
             WindowEvent::Destroyed => {}

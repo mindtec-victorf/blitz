@@ -260,7 +260,7 @@ impl Document for DioxusDocument {
             waker.wake_by_ref();
         }
 
-        true
+        subdoc_changes
     }
 
     fn handle_ui_event(&mut self, event: UiEvent) {

@@ -84,6 +84,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
     pub(crate) only: Option<(NodeId, PaintPart)>,
+    pub(crate) capture: Option<&'a RefCell<crate::retained::Capture>>,
 }
 
 /// One part of what an element paints on its own, without its descendants.
@@ -149,6 +150,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             selection_ranges,
             custom_widget_scenes,
             only: None,
+            capture: None,
         }
     }
 
@@ -804,13 +806,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .maybe_pop_layer(scene, css_clip_layer_pushed);
     }
 
-    fn render_node(
+    pub(crate) fn render_node(
         &self,
         scene: &mut impl PaintScene,
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
+        if let Some(capture) = self.capture {
+            if capture.borrow_mut().take_node(node_id, parent_style_transform, clip_rect) {
+                scene.append_scene(anyrender::Scene::new(), Affine::IDENTITY);
+                return;
+            }
+        }
         let node = &self.dom.as_ref().tree()[node_id];
 
         match &node.data {
@@ -1512,9 +1520,12 @@ impl ElementCx<'_, '_> {
 
     #[cfg(feature = "custom-widget")]
     fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
-        if let Some(widget_scene) = self.custom_widget_scene.and_then(|s| s.take()) {
-            let Point { x, y } = self.frame.content_box().origin();
-            let transform = self.transform.then_translate(Vec2 { x, y });
+        let Point { x, y } = self.frame.content_box().origin();
+        let transform = self.transform.then_translate(Vec2 { x, y });
+        if let Some(capture) = self.context.capture.filter(|_| self.element.custom_widget_data().is_some()) {
+            capture.borrow_mut().take_widget(self.node.id, transform);
+            scene.append_scene(anyrender::Scene::new(), Affine::IDENTITY);
+        } else if let Some(widget_scene) = self.custom_widget_scene.and_then(|s| s.take()) {
             scene.append_scene(widget_scene, transform);
         }
     }

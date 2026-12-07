@@ -54,7 +54,10 @@ impl BaseDocument {
     /// inline descendants of inline roots carry damage but are not layout
     /// children. Owned anonymous boxes are refreshed through `anonymous_blocks`,
     /// without revisiting their DOM children. Damage inside an anonymous box
-    /// also invalidates its cache by walking `layout_parent` upward.
+    /// also invalidates its cache by walking `layout_parent` upward. Each node
+    /// with damage of its own is appended to the list that
+    /// [`BaseDocument::take_own_damaged`] returns (beyond 4096 entries the
+    /// paint is marked dirty instead).
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
         let own_damage = if let Some(data) = self.nodes[node_id]
             .try_stylo_element_data_mut()
@@ -65,6 +68,13 @@ impl BaseDocument {
             return RestyleDamage::empty();
         };
         let mut damage = own_damage;
+        if !own_damage.is_empty() {
+            if self.own_damaged.len() < 4096 {
+                self.own_damaged.push(node_id);
+            } else {
+                self.paint_dirty = true;
+            }
+        }
 
         // Skip subtrees which contain no damage. Anonymous nodes are never
         // skipped themselves because damage marking walks the DOM parent

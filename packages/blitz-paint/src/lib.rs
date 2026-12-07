@@ -11,6 +11,7 @@ mod gradient;
 mod kurbo_css;
 mod layers;
 mod render;
+mod retained;
 mod sizing;
 mod text;
 mod text_decorations;
@@ -21,6 +22,7 @@ use anyrender::{PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
 use render::BlitzDomPainter;
 pub use render::PaintPart;
+pub use retained::{UiLayers, paint_pieces, record_layers};
 
 const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
     feature = "font-embolden",
