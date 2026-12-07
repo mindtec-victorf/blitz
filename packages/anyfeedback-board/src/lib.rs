@@ -35,7 +35,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 const UPLOAD_BUDGET: usize = 6 << 20;
 pub const LIVE_ZOOM: f64 = LOD;
 pub const LIVE_MAX: usize = 4;
-pub const LIVE_FRAME: Duration = Duration::from_millis(33);
+pub const LIVE_FRAME: Duration = Duration::from_millis(16);
 const LIVE_LOAD: Duration = Duration::from_secs(5);
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
@@ -389,19 +389,11 @@ pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     }
 }
 
-/// A frame of a playing screen: the part of the page in view rasterized at `scale`, its top-left corner at pixel `at` of
-/// the page rasterized at that scale.
-pub struct Frame {
-    pub image: ImageData,
-    pub scale: f64,
-    pub at: (u32, u32),
-}
-
 /// A screen playing its animations: the thread started by [`spawn_live`] stops once `stop` is set, and `frame` holds its
-/// latest frame.
+/// latest frame as a display list.
 pub struct Live {
     stop: Arc<AtomicBool>,
-    frame: Arc<Mutex<Option<Arc<Frame>>>>,
+    frame: Arc<Mutex<Option<Arc<Scene>>>>,
     rect: Rect,
 }
 
@@ -423,9 +415,9 @@ pub fn live_piece(rect: Rect, cam: (f64, f64, f64), w: f64, h: f64) -> Option<(f
 
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
 /// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`; then, until stopped, at most once every
-/// `LIVE_FRAME`, resolves its style and layout at the seconds elapsed since it opened, records its paint with [`paint`],
-/// rasterizes on the CPU the part [`live_piece`] finds in sight for the camera and view in `view`, stores it as the
-/// latest frame and calls `wake`. While no part is in sight it only waits.
+/// `LIVE_FRAME`, while [`live_piece`] finds part of it in sight for the camera and view in `view`, resolves its style
+/// and layout at the seconds elapsed since it opened, records its paint with [`paint`], stores it as the latest frame and
+/// calls `wake`. While no part is in sight it only waits.
 pub fn spawn_live(
     url: Url,
     rect: Rect,
@@ -443,11 +435,9 @@ pub fn spawn_live(
         while !stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             let View { cam, w, h, .. } = *view.lock().unwrap();
-            if let Some((scale, piece)) = live_piece(rect, cam, w, h) {
+            if live_piece(rect, cam, w, h).is_some() {
                 doc.as_mut().resolve(start.elapsed().as_secs_f64());
-                let scene = paint(&mut doc, size);
-                let image = bake_piece(&scene, scale, piece);
-                *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (piece.0, piece.1) }));
+                *slot.lock().unwrap() = Some(Arc::new(paint(&mut doc, size)));
                 wake();
             }
             std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));
@@ -1083,8 +1073,8 @@ impl Engine {
     /// marked `animated` whose page is at its current size, at zoom `LIVE_ZOOM` or above, the `LIVE_MAX` nearest the
     /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, stops the screens no longer chosen or whose
     /// box changed, and
-    /// returns the latest [`Frame`] of each chosen screen that has one.
-    fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Frame>> {
+    /// returns the latest frame of each chosen screen that has one.
+    fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Scene>> {
         let (zoom, px, py) = cam;
         let (cx, cy) = (px + view_w / zoom / 2.0, py + view_h / zoom / 2.0);
         let mut chosen: Vec<usize> = if zoom < LIVE_ZOOM {
@@ -1131,7 +1121,7 @@ impl Engine {
     /// once it is due; the bakers' queue is emptied. Above it, each visible screen is drawn as [`draw_board`] draws it at
     /// the scale [`tier`] picks for the zoom [`texture_zoom`] gives for the time the camera has been still (calling `wake`
     /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists),
-    /// with the latest [`Frame`] of each screen [`Engine::play`] chooses drawn over its pieces:
+    /// except the screens [`Engine::play`] chooses, each drawn by replaying the latest frame of its animations once it has one:
     /// above 100% by replaying its display list; otherwise as the [`pieces`] of its texture at that scale that meet the
     /// view. A piece whose page area [`blank_strips`] finds blank is drawn as a solid fill of its color, never
     /// rasterized. A `QUARTER` piece is the screen's own, from [`quarter_pieces`], never cached nor baked on request. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
@@ -1238,6 +1228,9 @@ impl Engine {
         let shown = visible(&self.rects, cam, view_w, view_h);
         let playing = self.play(&shown, cam, view_w, view_h);
         for &k in &shown {
+            if playing.contains_key(&k) {
+                continue;
+            }
             let (Some(screen), Some(t)) = (&self.screens[k], tier(pick)) else {
                 continue;
             };
@@ -1368,10 +1361,11 @@ impl Engine {
                     };
                     (tex, SCALES[t], at)
                 })
-                .chain(playing.get(&k).map(|f| (Tex::Image(&f.image), f.scale, f.at)))
         };
         let replay = tier(pick).is_none();
-        let scene = |k: usize| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene);
+        let scene = |k: usize| {
+            playing.get(&k).map(|s| &**s).or_else(|| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene))
+        };
         let shown = draw_board(
             painter,
             &self.rects,
@@ -1830,7 +1824,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(*frames.lock().unwrap() >= 3);
-        let frame = live.frame.lock().unwrap().clone().unwrap();
-        assert_eq!((frame.scale, frame.at, frame.image.width, frame.image.height), (1.0, (0, 0), 200, 100));
+        assert!(live.frame.lock().unwrap().is_some());
     }
 }
