@@ -35,7 +35,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 const UPLOAD_BUDGET: usize = 6 << 20;
 pub const LIVE_ZOOM: f64 = 0.15;
 pub const LIVE_MAX: usize = 4;
-pub const LIVE_FRAME: Duration = Duration::from_millis(33);
+pub const LIVE_FRAME: Duration = Duration::from_millis(50);
 const LIVE_LOAD: Duration = Duration::from_secs(5);
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
@@ -389,32 +389,68 @@ pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     }
 }
 
-/// A screen playing its animations: the thread started by [`spawn_live`] stops once `stop` is set, and `scene` holds the
-/// display list of its latest frame.
-pub struct Live {
-    stop: Arc<AtomicBool>,
-    scene: Arc<Mutex<Option<Arc<Scene>>>>,
-    size: (f64, f64),
+/// A frame of a playing screen: the part of the page in view rasterized at `scale`, its top-left corner at pixel `at` of
+/// the page rasterized at that scale.
+pub struct Frame {
+    pub image: ImageData,
+    pub scale: f64,
+    pub at: (u32, u32),
 }
 
-/// Starts a thread that opens the page at `url` as [`open`] does with a `size` viewport, waiting up to `LIVE_LOAD` for
-/// its resources, inside the Tokio runtime `handle`, then until stopped resolves its style and layout at the seconds
-/// elapsed since it opened, records its paint with [`paint`], stores it as the latest frame and calls `wake`, once every
-/// `LIVE_FRAME` at most.
-pub fn spawn_live(url: Url, size: (f64, f64), wake: Arc<dyn Fn() + Send + Sync>, handle: tokio::runtime::Handle) -> Live {
-    let live = Live { stop: Arc::new(AtomicBool::new(false)), scene: Arc::new(Mutex::new(None)), size };
-    let (stop, slot) = (live.stop.clone(), live.scene.clone());
+/// A screen playing its animations: the thread started by [`spawn_live`] stops once `stop` is set, and `frame` holds its
+/// latest frame.
+pub struct Live {
+    stop: Arc<AtomicBool>,
+    frame: Arc<Mutex<Option<Arc<Frame>>>>,
+    rect: Rect,
+}
+
+/// The part of a page shown in box `rect` (board units, its size the page's size in CSS px) that a `w` x `h` view sees
+/// at camera `(zoom, pan_x, pan_y)`, as the scale to rasterize it at (the smallest of `TINY`, `QUARTER`, `LOD` and 1.0
+/// that is at least `zoom`, 1.0 above it) and the piece `(x, y, width, height)` in pixels of the page at that scale, or
+/// none when no part of the page is in view.
+pub fn live_piece(rect: Rect, cam: (f64, f64, f64), w: f64, h: f64) -> Option<(f64, (u32, u32, u32, u32))> {
+    let (zoom, px, py) = cam;
+    let seen = rect.intersect(Rect::new(px, py, px + w / zoom, py + h / zoom));
+    if seen.width() <= 0.0 || seen.height() <= 0.0 {
+        return None;
+    }
+    let scale = tier(zoom).map_or(1.0, |t| SCALES[t]);
+    let (x0, y0) = (((seen.x0 - rect.x0) * scale).floor(), ((seen.y0 - rect.y0) * scale).floor());
+    let (x1, y1) = (((seen.x1 - rect.x0) * scale).ceil(), ((seen.y1 - rect.y0) * scale).ceil());
+    Some((scale, (x0 as u32, y0 as u32, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)))
+}
+
+/// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
+/// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`; then, until stopped, at most once every
+/// `LIVE_FRAME`, resolves its style and layout at the seconds elapsed since it opened, records its paint with [`paint`],
+/// rasterizes on the CPU the part [`live_piece`] finds in sight for the camera and view in `view`, stores it as the
+/// latest frame and calls `wake`. While no part is in sight it only waits.
+pub fn spawn_live(
+    url: Url,
+    rect: Rect,
+    view: Arc<Mutex<View>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    handle: tokio::runtime::Handle,
+) -> Live {
+    let size = (rect.width(), rect.height());
+    let live = Live { stop: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect };
+    let (stop, slot) = (live.stop.clone(), live.frame.clone());
     std::thread::spawn(move || {
         let _guard = handle.enter();
         let (mut doc, _) = open(&url, size, LIVE_LOAD);
         let start = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            let frame = Instant::now();
-            doc.as_mut().resolve(start.elapsed().as_secs_f64());
-            let scene = Arc::new(paint(&mut doc, size));
-            *slot.lock().unwrap() = Some(scene);
-            wake();
-            std::thread::sleep(LIVE_FRAME.saturating_sub(frame.elapsed()));
+            let began = Instant::now();
+            let View { cam, w, h, .. } = *view.lock().unwrap();
+            if let Some((scale, piece)) = live_piece(rect, cam, w, h) {
+                doc.as_mut().resolve(start.elapsed().as_secs_f64());
+                let scene = paint(&mut doc, size);
+                let image = bake_piece(&scene, scale, piece);
+                *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (piece.0, piece.1) }));
+                wake();
+            }
+            std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));
         }
     });
     live
@@ -1045,9 +1081,10 @@ impl Engine {
 
     /// Chooses which of the screens `shown` play their animations at camera `cam` in a `view_w` x `view_h` view: those
     /// marked `animated` whose page is at its current size, at zoom `LIVE_ZOOM` or above, the `LIVE_MAX` nearest the
-    /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, stops the screens no longer chosen, and
-    /// returns the latest frame of each chosen screen that has one.
-    fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Scene>> {
+    /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, stops the screens no longer chosen or whose
+    /// box changed, and
+    /// returns the latest [`Frame`] of each chosen screen that has one.
+    fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Frame>> {
         let (zoom, px, py) = cam;
         let (cx, cy) = (px + view_w / zoom / 2.0, py + view_h / zoom / 2.0);
         let mut chosen: Vec<usize> = if zoom < LIVE_ZOOM {
@@ -1068,19 +1105,19 @@ impl Engine {
         };
         chosen.sort_by(|a, b| far(a).total_cmp(&far(b)));
         chosen.truncate(LIVE_MAX);
-        self.live.retain(|k, live| chosen.contains(k) && live.size == (self.rects[*k].width(), self.rects[*k].height()));
+        self.live.retain(|k, live| chosen.contains(k) && live.rect == self.rects[*k]);
         for &k in &chosen {
             if !self.live.contains_key(&k)
                 && let Some(url) = self.urls.get(k)
             {
                 let size = (self.rects[k].width(), self.rects[k].height());
-                let live = spawn_live(url.clone(), size, self.wake.clone(), self.handle.clone());
+                let live = spawn_live(url.clone(), self.rects[k], self.view.clone(), self.wake.clone(), self.handle.clone());
                 self.live.insert(k, live);
             }
         }
         self.live
             .iter()
-            .filter_map(|(&k, live)| live.scene.lock().unwrap().clone().map(|s| (k, s)))
+            .filter_map(|(&k, live)| live.frame.lock().unwrap().clone().map(|f| (k, f)))
             .collect()
     }
 
@@ -1094,7 +1131,7 @@ impl Engine {
     /// once it is due; the bakers' queue is emptied. Above it, each visible screen is drawn as [`draw_board`] draws it at
     /// the scale [`tier`] picks for the zoom [`texture_zoom`] gives for the time the camera has been still (calling `wake`
     /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists),
-    /// except the screens [`Engine::play`] chooses, each drawn by replaying the latest frame of its animations once it has one:
+    /// with the latest [`Frame`] of each screen [`Engine::play`] chooses drawn over its pieces:
     /// above 100% by replaying its display list; otherwise as the [`pieces`] of its texture at that scale that meet the
     /// view. A piece whose page area [`blank_strips`] finds blank is drawn as a solid fill of its color, never
     /// rasterized. A `QUARTER` piece is the screen's own, from [`quarter_pieces`], never cached nor baked on request. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
@@ -1201,9 +1238,6 @@ impl Engine {
         let shown = visible(&self.rects, cam, view_w, view_h);
         let playing = self.play(&shown, cam, view_w, view_h);
         for &k in &shown {
-            if playing.contains_key(&k) {
-                continue;
-            }
             let (Some(screen), Some(t)) = (&self.screens[k], tier(pick)) else {
                 continue;
             };
@@ -1334,11 +1368,10 @@ impl Engine {
                     };
                     (tex, SCALES[t], at)
                 })
+                .chain(playing.get(&k).map(|f| (Tex::Image(&f.image), f.scale, f.at)))
         };
         let replay = tier(pick).is_none();
-        let scene = |k: usize| {
-            playing.get(&k).map(|s| &**s).or_else(|| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene))
-        };
+        let scene = |k: usize| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene);
         let shown = draw_board(
             painter,
             &self.rects,
@@ -1762,6 +1795,14 @@ mod tests {
     }
 
     #[test]
+    fn live_piece_is_the_part_in_view_at_the_texture_scale() {
+        let rect = Rect::new(100.0, 100.0, 1540.0, 1000.0);
+        assert_eq!(live_piece(rect, (0.2, 0.0, 0.0), 400.0, 300.0), Some((0.25, (0, 0, 360, 225))));
+        assert_eq!(live_piece(rect, (2.0, 200.0, 200.0), 400.0, 300.0), Some((1.0, (100, 100, 200, 150))));
+        assert_eq!(live_piece(rect, (1.0, 5000.0, 0.0), 400.0, 300.0), None);
+    }
+
+    #[test]
     fn an_endless_animation_marks_the_screen_animated_and_plays_frames() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _guard = runtime.enter();
@@ -1782,12 +1823,14 @@ mod tests {
         assert!(!b);
         let frames = Arc::new(Mutex::new(0usize));
         let count = frames.clone();
-        let live = spawn_live(moving, size, Arc::new(move || *count.lock().unwrap() += 1), runtime.handle().clone());
+        let view = Arc::new(Mutex::new(View { cam: (1.0, 0.0, 0.0), w: 200.0, h: 100.0, go: true, stop: false }));
+        let live = spawn_live(moving, Rect::new(0.0, 0.0, 200.0, 100.0), view, Arc::new(move || *count.lock().unwrap() += 1), runtime.handle().clone());
         let until = Instant::now() + Duration::from_secs(10);
         while *frames.lock().unwrap() < 3 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(*frames.lock().unwrap() >= 3);
-        assert!(live.scene.lock().unwrap().is_some());
+        let frame = live.frame.lock().unwrap().clone().unwrap();
+        assert_eq!((frame.scale, frame.at, frame.image.width, frame.image.height), (1.0, (0, 0), 200, 100));
     }
 }
