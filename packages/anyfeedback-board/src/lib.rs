@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
-pub use url;
+pub use {anyrender, blitz_dom, peniko, url};
 
 pub const LOD: f64 = 0.5;
 pub const TINY: f64 = 0.125;
@@ -521,8 +521,11 @@ pub struct Engine {
     full: HashMap<usize, ImageData>,
     full_order: VecDeque<usize>,
     pending: HashSet<usize>,
-    to_baker: Sender<(usize, Arc<Scene>)>,
+    to_baker: Sender<(usize, Arc<Scene>, (f64, f64))>,
     from_baker: Receiver<(usize, Arc<Scene>, ImageData)>,
+    to_screens: Sender<(usize, Baked)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    handle: tokio::runtime::Handle,
     pub background: Option<Color>,
 }
 
@@ -549,17 +552,24 @@ impl Engine {
             stop: false,
         }));
         let (to_screens, from_loader) = channel();
-        spawn_loaders(urls, &rects, view.clone(), to_screens, wake.clone(), handle);
-        let (to_baker, baker_inbox) = channel::<(usize, Arc<Scene>)>();
+        spawn_loaders(
+            urls,
+            &rects,
+            view.clone(),
+            to_screens.clone(),
+            wake.clone(),
+            handle.clone(),
+        );
+        let (to_baker, baker_inbox) = channel::<(usize, Arc<Scene>, (f64, f64))>();
         let (baker_outbox, from_baker) = channel();
-        let sizes: Vec<(f64, f64)> = rects.iter().map(|r| (r.width(), r.height())).collect();
+        let baker_wake = wake.clone();
         std::thread::spawn(move || {
-            for (k, scene) in baker_inbox {
-                let image = bake_one(&scene, sizes[k], 1.0);
+            for (k, scene, size) in baker_inbox {
+                let image = bake_one(&scene, size, 1.0);
                 if baker_outbox.send((k, scene, image)).is_err() {
                     break;
                 }
-                wake();
+                baker_wake();
             }
         });
         Self {
@@ -576,6 +586,9 @@ impl Engine {
             pending: HashSet::new(),
             to_baker,
             from_baker,
+            to_screens,
+            wake,
+            handle,
             background: None,
         }
     }
@@ -605,12 +618,33 @@ impl Engine {
         self.screens.get(k)?.as_ref()
     }
 
-    /// Moves screen `k` to the box `rect`, which must keep its size, marking the mosaic tiles under its old and new place
-    /// to be rebuilt.
+    /// Moves screen `k` to the box `rect`, marking the mosaic tiles under its old and new place to be rebuilt. The screen
+    /// keeps the content it has, drawn at its own size from the box's top-left corner.
     pub fn set_rect(&mut self, k: usize, rect: Rect) {
         self.stale.extend(tiles_of(self.rects[k]));
         self.stale.extend(tiles_of(rect));
         self.rects[k] = rect;
+    }
+
+    /// Shows screen `k` in the box `rect` and loads it again from `url` with `rect`'s size as its viewport, on a thread of
+    /// its own that waits for the page's linked resources up to `LATE_WAIT` and then calls the engine's `wake`. The
+    /// version already loaded stays on the board, at its own size, until the new one arrives; a version whose size no
+    /// longer matches the screen's box when it arrives is dropped.
+    pub fn reload(&mut self, k: usize, url: Url, rect: Rect) {
+        self.set_rect(k, rect);
+        let (out, wake, handle) = (
+            self.to_screens.clone(),
+            self.wake.clone(),
+            self.handle.clone(),
+        );
+        let size = (rect.width(), rect.height());
+        std::thread::spawn(move || {
+            let _guard = handle.enter();
+            let (mut doc, _) = open(&url, size, LATE_WAIT);
+            if out.send((k, baked(&mut doc, size))).is_ok() {
+                wake();
+            }
+        });
     }
 
     /// Stores the full-size textures the baker thread has finished for the current version of their screen, asks it for
@@ -632,7 +666,7 @@ impl Engine {
                 && !self.full.contains_key(&k)
                 && self.pending.insert(k)
             {
-                let _ = self.to_baker.send((k, screen.scene.clone()));
+                let _ = self.to_baker.send((k, screen.scene.clone(), screen.size));
             }
         }
         let cap = FULL_CACHE.max(shown.len());
@@ -668,6 +702,9 @@ impl Engine {
             (view.cam, view.w, view.h, view.go) = (cam, view_w, view_h, true);
         }
         while let Ok((k, screen)) = self.from_loader.try_recv() {
+            if screen.size != (self.rects[k].width(), self.rects[k].height()) {
+                continue;
+            }
             let again = self.screens[k].replace(screen).is_some();
             self.stale.extend(tiles_of(self.rects[k]));
             if again {
