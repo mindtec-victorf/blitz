@@ -833,7 +833,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node: &'dom Node,
         layout: Layout,
         transform: Affine,
-        custom_widget_scene: Option<&'a Scene>,
+        custom_widget_scene: Option<&'a std::cell::Cell<Option<Scene>>>,
     ) -> ElementCx<'dom, 'a> {
         let style = node
             .stylo_element_data()
@@ -923,7 +923,7 @@ struct ElementCx<'dom, 'a> {
     list_item: Option<&'dom ListItemLayout>,
     devtools: &'dom DevtoolSettings,
     #[cfg_attr(not(feature = "custom-widget"), expect(unused))]
-    custom_widget_scene: Option<&'a Scene>,
+    custom_widget_scene: Option<&'a std::cell::Cell<Option<Scene>>>,
 }
 
 /// Converts parley BoundingBox into peniko Rect
@@ -1512,12 +1512,10 @@ impl ElementCx<'_, '_> {
 
     #[cfg(feature = "custom-widget")]
     fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
-        if let Some(widget_scene) = self.custom_widget_scene {
+        if let Some(widget_scene) = self.custom_widget_scene.and_then(|s| s.take()) {
             let Point { x, y } = self.frame.content_box().origin();
             let transform = self.transform.then_translate(Vec2 { x, y });
-
-            // TODO: eliminate clone
-            scene.append_scene(widget_scene.clone(), transform);
+            scene.append_scene(widget_scene, transform);
         }
     }
 

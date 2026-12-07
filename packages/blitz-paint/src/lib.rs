@@ -32,7 +32,7 @@ const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
 const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
 
 /// Pre-computed `Scene`s for each CustomWidget, keyed by `(document id, node id)`
-type CustomWidgetSceneMap = HashMap<(usize, NodeId), Scene>;
+type CustomWidgetSceneMap = HashMap<(usize, NodeId), std::cell::Cell<Option<Scene>>>;
 
 /// Paints only `part` of element `node_id` of `doc` (see [`PaintPart`]), where [`paint_scene`] with the same arguments
 /// would draw it, with its ancestors' transforms, clips, opacity, filters and blending but nothing else of theirs, and
@@ -117,7 +117,7 @@ fn build_custom_widget_scenes(
     let custom_widget_node_ids = doc.custom_widget_node_ids();
     for node_id in custom_widget_node_ids.into_iter() {
         if let Some(scene) = process_custom_widget_node(doc, render_ctx, node_id, scale) {
-            custom_widget_scenes.insert((doc_id, node_id), scene);
+            custom_widget_scenes.insert((doc_id, node_id), std::cell::Cell::new(Some(scene)));
         }
     }
 
