@@ -15,6 +15,8 @@ use url::Url;
 
 pub use {anyrender, blitz_dom, peniko, url};
 
+pub mod dither;
+
 pub const LOD: f64 = 0.5;
 pub const TINY: f64 = 0.125;
 pub const QUARTER: f64 = 0.25;

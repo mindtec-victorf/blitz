@@ -96,6 +96,7 @@ struct Canvas {
     modifiers: ModifiersState,
     animate: bool,
     stress: bool,
+    dither: Option<(anyfeedback_board::dither::Dither, usize)>,
     frames: u32,
     frame_ms: f64,
     worst_ms: f64,
@@ -175,10 +176,15 @@ impl Canvas {
         let zoom = camera.zoom;
         let started = Instant::now();
         let mut drawn = 0;
-        let (engine, origins, pins, edges, edge_labels, decisions, labels) =
-            (&mut self.engine, &self.origins, &self.pins, &self.edges, &self.edge_labels, &self.decisions, &self.labels);
+        let secs = self.started.elapsed().as_secs_f64();
+        let (engine, origins, pins, edges, edge_labels, decisions, labels, dither) =
+            (&mut self.engine, &self.origins, &self.pins, &self.edges, &self.edge_labels, &self.decisions, &self.labels, &self.dither);
         self.renderer.render(|p| {
             drawn = engine.paint(p, cam, w, h);
+            if let Some((dither, n)) = dither {
+                let rects: Vec<Rect> = origins.iter().map(|&(x, y)| Rect::new(x, y, x + FW, y + FH)).collect();
+                anyfeedback_board::dither::draw(p, &rects, |k| k < *n, dither, cam, w, h, secs);
+            }
             draw_flow(p, origins, decisions, edges, edge_labels, labels, cam, w, h);
             for pin in pins {
                 let (x, y) = origins[pin.screen];
@@ -376,6 +382,7 @@ impl ApplicationHandler for Canvas {
 /// `(x, y)` of its screen, or `html` when no element is there, separated by a tab.
 /// With `CANVAS_SHOT=<file.png>` no window opens: once every screen has its resources (or has waited `LATE_WAIT`),
 /// the whole board, fitted to 1600x1000 and drawn on the CPU from the textures with its arrows, is saved to that PNG file.
+/// With `CANVAS_DITHER=<n>` the first n screens show the animated dither of an agent at work.
 /// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out (with `CANVAS_ANIMATE=stress` it follows
 /// [`stress_camera`] instead), redrawing as fast as the GPU allows. The fps, frame time,
 /// zoom and screens drawn are printed and shown in the title once per second. A `primeiro quadro` line is printed once the
@@ -474,6 +481,7 @@ fn main() {
         modifiers: ModifiersState::empty(),
         animate: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "1" || v == "stress"),
         stress: std::env::var("CANVAS_ANIMATE").is_ok_and(|v| v == "stress"),
+        dither: std::env::var("CANVAS_DITHER").ok().and_then(|v| v.parse().ok()).map(|n| (anyfeedback_board::dither::Dither::new(anyfeedback_board::dither::Style::Scan), n)),
         frames: 0,
         frame_ms: 0.0,
         worst_ms: 0.0,
