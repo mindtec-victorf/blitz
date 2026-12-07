@@ -20,11 +20,13 @@ pub mod dither;
 pub const LOD: f64 = 0.5;
 pub const TINY: f64 = 0.125;
 pub const QUARTER: f64 = 0.25;
-pub const TILE: u32 = 2048;
+pub const TILE: u32 = 1024;
 pub const FIRST_WAIT: Duration = Duration::from_millis(500);
 pub const LATE_WAIT: Duration = Duration::from_secs(60);
 const MOSAIC_EVERY: Duration = Duration::from_millis(250);
 const FULL_CACHE: usize = 16;
+const SETTLE: Duration = Duration::from_millis(150);
+const UPLOAD_BUDGET: usize = 6 << 20;
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
 /// current Tokio runtime. An unreadable page, or one answered with an error status, comes back empty after its URL and
@@ -198,6 +200,45 @@ pub fn tier(zoom: f64, textures: [Option<&ImageData>; 4]) -> Option<(&ImageData,
                 .rev()
                 .find_map(|&(t, s)| t.map(|t| (t, s)))
         })
+}
+
+/// The zoom to pick a screen's texture for, at camera `zoom`, when the camera has not moved for `still`: `zoom` itself,
+/// except above 100% while `still` is shorter than `SETTLE`, where it is 100%, so a moving camera magnifies the
+/// full-size texture and only a settled one replays the display list.
+pub fn texture_zoom(zoom: f64, still: Duration) -> f64 {
+    if still < SETTLE { zoom.min(1.0) } else { zoom }
+}
+
+/// Of the textures `wanted` (the one to draw) and `others` (the rest of the same screen), each with the scale it was
+/// rasterized at, the one to draw this frame given the ids in `resident` of the images already on the GPU and the
+/// bytes `spent` on uploads so far this frame: `wanted` when it is resident, when nothing has been spent yet or when it
+/// fits in what is left of `UPLOAD_BUDGET` (adding its size to `spent` and its id to `resident`); otherwise the resident
+/// one whose scale is nearest `wanted`'s (the larger on a tie), or, when none is resident, `wanted` anyway, uploaded
+/// as above. Also returns whether `wanted` was put off for a resident stand-in.
+pub fn affordable<'a>(
+    wanted: (&'a ImageData, f64),
+    others: impl IntoIterator<Item = (&'a ImageData, f64)>,
+    resident: &mut HashSet<u64>,
+    spent: &mut usize,
+) -> ((&'a ImageData, f64), bool) {
+    let (image, scale) = wanted;
+    let size = image.data.len();
+    if resident.contains(&image.data.id()) {
+        return (wanted, false);
+    }
+    if *spent > 0 && *spent + size > UPLOAD_BUDGET {
+        let far = |s: f64| ((s / scale).ln().abs(), -s);
+        let stand_in = others
+            .into_iter()
+            .filter(|(t, _)| resident.contains(&t.data.id()))
+            .min_by(|a, b| far(a.1).partial_cmp(&far(b.1)).unwrap());
+        if let Some(stand_in) = stand_in {
+            return (stand_in, true);
+        }
+    }
+    *spent += size;
+    resident.insert(image.data.id());
+    (wanted, false)
 }
 
 /// The mosaic tiles, as `(column, row)`, that the screen whose box in board units is `rect` overlaps: tile `(tx, ty)`
@@ -527,9 +568,13 @@ pub struct Engine {
     to_baker: Sender<(usize, Arc<Scene>, (f64, f64))>,
     from_baker: Receiver<(usize, Arc<Scene>, ImageData)>,
     to_screens: Sender<(usize, Baked)>,
+    cam: (f64, f64, f64),
+    moved_at: Instant,
+    settle_due: Option<Instant>,
     wake: Arc<dyn Fn() + Send + Sync>,
     handle: tokio::runtime::Handle,
     pub background: Option<Color>,
+    resident: HashSet<u64>,
 }
 
 impl Engine {
@@ -591,9 +636,13 @@ impl Engine {
             to_baker,
             from_baker,
             to_screens,
+            cam,
+            moved_at: Instant::now(),
+            settle_due: None,
             wake,
             handle,
             background: None,
+            resident: HashSet::new(),
         }
     }
 
@@ -681,7 +730,9 @@ impl Engine {
                 i += 1;
             } else {
                 self.full_order.remove(i);
-                self.full.remove(&k);
+                if let Some(t) = self.full.remove(&k) {
+                    self.resident.remove(&t.data.id());
+                }
             }
         }
     }
@@ -690,9 +741,15 @@ impl Engine {
     /// view's top-left corner in board units) in a `view_w` x `view_h` view, over `background` when set. First passes
     /// the camera and view on to the loaders (letting them start), and stores the screens they have finished, replacing
     /// the earlier version and full-size texture of a screen sent again. At or below `TINY` zoom the board is drawn as
-    /// its mosaic after rebuilding the tiles that changed (at most every `MOSAIC_EVERY`, but at once when there are none
-    /// yet; a rebuild put off calls the engine's `wake` once it is due); otherwise each visible screen as [`draw_board`] draws it with the texture [`Baked::texture`] picks, using the
-    /// full-size textures [`Engine::cache_full`] keeps between `LOD` and 100%. Returns how many screens are in view.
+    /// its mosaic after rebuilding the tiles that changed: all of them when there are none yet, otherwise, once
+    /// `MOSAIC_EVERY` has passed since the last rebuild finished, as many per frame as fit in `UPLOAD_BUDGET` (at least
+    /// one), calling the engine's `wake` while some are left and, for a rebuild put off, once it is due. Otherwise each
+    /// visible screen is drawn as [`draw_board`] draws it, with the texture [`Baked::texture`] picks at the zoom
+    /// [`texture_zoom`] gives for the time the camera has been still (calling `wake` once that time reaches `SETTLE`, so
+    /// a camera that stops above 100% gets a frame that replays the display lists), using the full-size textures
+    /// [`Engine::cache_full`] keeps above `LOD`, and limited by [`affordable`] to the textures already on the GPU plus
+    /// what fits in `UPLOAD_BUDGET` this frame, calling `wake` when a texture was put off so a later frame uploads it.
+    /// Returns how many screens are in view.
     pub fn paint(
         &mut self,
         painter: &mut impl PaintScene,
@@ -709,28 +766,43 @@ impl Engine {
             if screen.size != (self.rects[k].width(), self.rects[k].height()) {
                 continue;
             }
-            let again = self.screens[k].replace(screen).is_some();
+            let old = self.screens[k].replace(screen);
             self.stale.extend(tiles_of(self.rects[k]));
-            if again {
+            if let Some(old) = old {
+                for t in [old.tiny, old.quarter, old.lod]
+                    .iter()
+                    .chain(self.full.get(&k))
+                {
+                    self.resident.remove(&t.data.id());
+                }
                 self.full.remove(&k);
                 self.full_order.retain(|&f| f != k);
             } else {
                 self.loaded += 1;
             }
         }
+        let mut spent = 0;
         if zoom <= TINY {
             if !self.stale.is_empty()
                 && (self.tiles.is_empty() || self.mosaic_at.elapsed() >= MOSAIC_EVERY)
             {
-                for tile in std::mem::take(&mut self.stale) {
+                let all = self.tiles.is_empty();
+                while let Some(&tile) = self.stale.iter().next()
+                    && (all || spent + (TILE * TILE * 4) as usize <= UPLOAD_BUDGET)
+                {
+                    self.stale.remove(&tile);
                     let screens = &self.screens;
-                    self.tiles.insert(
-                        tile,
-                        mosaic_tile(tile, &self.rects, |k| screens[k].as_ref().map(|s| &s.tiny)),
-                    );
+                    let image =
+                        mosaic_tile(tile, &self.rects, |k| screens[k].as_ref().map(|s| &s.tiny));
+                    spent += image.data.len();
+                    self.tiles.insert(tile, image);
                 }
-                self.mosaic_at = Instant::now();
-                self.mosaic_wake = false;
+                if self.stale.is_empty() {
+                    self.mosaic_at = Instant::now();
+                    self.mosaic_wake = false;
+                } else {
+                    (self.wake)();
+                }
             } else if !self.stale.is_empty() && !std::mem::replace(&mut self.mosaic_wake, true) {
                 let (wake, wait) = (
                     self.wake.clone(),
@@ -744,11 +816,53 @@ impl Engine {
             draw_mosaic(painter, &self.tiles, cam, view_w, view_h, self.background);
             return visible(&self.rects, cam, view_w, view_h).len();
         }
-        if zoom > LOD && zoom <= 1.0 {
+        if cam != self.cam {
+            (self.cam, self.moved_at) = (cam, Instant::now());
+        }
+        let still = self.moved_at.elapsed();
+        let pick = texture_zoom(zoom, still);
+        if pick < zoom && self.settle_due.is_none_or(|due| due <= Instant::now()) {
+            let due = self.moved_at + SETTLE;
+            self.settle_due = Some(due);
+            let wake = self.wake.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                wake();
+            });
+        }
+        if pick > LOD {
             self.cache_full(&visible(&self.rects, cam, view_w, view_h));
         }
-        let (screens, full) = (&self.screens, &self.full);
-        let texture = |k: usize| screens[k].as_ref()?.texture(zoom, full.get(&k));
+        let mut picks = HashMap::new();
+        let mut behind = false;
+        for k in visible(&self.rects, cam, view_w, view_h) {
+            let Some(screen) = &self.screens[k] else {
+                continue;
+            };
+            let full = self.full.get(&k);
+            let Some(wanted) = screen.texture(pick, full) else {
+                continue;
+            };
+            let others = [
+                Some((&screen.tiny, TINY)),
+                Some((&screen.quarter, QUARTER)),
+                Some((&screen.lod, LOD)),
+                full.map(|f| (f, 1.0)),
+            ];
+            let (chosen, late) = affordable(
+                wanted,
+                others.into_iter().flatten(),
+                &mut self.resident,
+                &mut spent,
+            );
+            behind |= late;
+            picks.insert(k, chosen);
+        }
+        if behind {
+            (self.wake)();
+        }
+        let screens = &self.screens;
+        let texture = |k: usize| picks.get(&k).copied();
         let scene = |k: usize| screens[k].as_ref().map(|s| &*s.scene);
         draw_board(
             painter,
@@ -839,6 +953,39 @@ mod tests {
             pixel(&second, (400.0 * TINY) as u32 - 10, 5),
             vec![0, 0, 0, 0]
         );
+    }
+
+    /// A moving camera above 100% picks textures as at 100%; a still one, or any camera at or below 100%, at its zoom.
+    #[test]
+    fn moving_camera_magnifies_instead_of_replaying() {
+        assert_eq!(texture_zoom(1.5, Duration::ZERO), 1.0);
+        assert_eq!(texture_zoom(1.5, SETTLE), 1.5);
+        assert_eq!(texture_zoom(0.3, Duration::ZERO), 0.3);
+    }
+
+    /// Uploads stop at `UPLOAD_BUDGET` once one has been made, a texture over budget gives way to the resident one of
+    /// nearest scale, and a screen with nothing resident is uploaded anyway.
+    #[test]
+    fn uploads_stay_within_the_frame_budget() {
+        let img = |bytes: usize| ImageData {
+            data: Blob::from(vec![0u8; bytes]),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: 1,
+            height: 1,
+        };
+        let (tiny, lod, full, other) = (img(4), img(8), img(UPLOAD_BUDGET), img(UPLOAD_BUDGET));
+        let mut resident = HashSet::from([tiny.data.id(), lod.data.id()]);
+        let mut spent = 0;
+        let others = [(&tiny, TINY), (&lod, LOD)];
+        let (pick, late) = affordable((&full, 1.0), others, &mut resident, &mut spent);
+        assert!(std::ptr::eq(pick.0, &full) && !late);
+        assert_eq!(spent, UPLOAD_BUDGET);
+        let (pick, late) = affordable((&other, 1.0), others, &mut resident, &mut spent);
+        assert!(std::ptr::eq(pick.0, &lod) && late);
+        let (pick, late) = affordable((&other, 1.0), [], &mut resident, &mut spent);
+        assert!(std::ptr::eq(pick.0, &other) && !late);
+        assert!(resident.contains(&other.data.id()));
     }
 
     /// Only the screens whose boxes meet the view are visible.

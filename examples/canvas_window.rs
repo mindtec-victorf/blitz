@@ -16,7 +16,7 @@ use peniko::ImageData;
 use std::collections::HashMap;
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc, time::{Duration, Instant}};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -101,7 +101,10 @@ struct Canvas {
     frame_ms: f64,
     worst_ms: f64,
     gaps: Vec<f64>,
+    slow: u32,
     last_frame: Option<Instant>,
+    frame_interval: Option<Duration>,
+    slot: Option<Instant>,
     since: Instant,
     started: Instant,
     first: bool,
@@ -155,13 +158,22 @@ impl Canvas {
     /// Renders one frame of the board with the current camera (fitting the whole board on the first frame) as
     /// [`Engine::paint`] draws it, with the flow and the pins over it, printing how long loading took once every screen
     /// has come in once, then, once per second, prints and shows in the window title the fps, mean frame time, the longest gap
-    /// between two frames, the 95th percentile of those gaps, zoom and the number of screens drawn. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
+    /// between two frames, the 95th percentile of those gaps, how many gaps were over 20 ms, zoom and the number of screens drawn. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
     /// down to one screen and back across the board, and the next frame is asked for at once, to measure the
-    /// sustained frame rate.
+    /// sustained frame rate. With a frame interval set, frames start on a steady grid of that interval, waiting for the
+    /// next slot when early and starting a new grid when more than one interval behind.
     fn redraw(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
         };
+        if let Some(interval) = self.frame_interval {
+            let now = Instant::now();
+            let due = self.slot.map(|last| last + interval).filter(|due| *due + interval > now).unwrap_or(now);
+            if now < due {
+                std::thread::sleep(due - now);
+            }
+            self.slot = Some(due);
+        }
         let (w, h) = (self.size.width as f64, self.size.height as f64);
         let camera = self.camera.get_or_insert_with(|| {
             let (bw, bh) = board_size(&self.origins, &self.decisions.iter().map(|(r, _)| *r).collect::<Vec<_>>());
@@ -212,6 +224,7 @@ impl Canvas {
             let gap = (now - last).as_secs_f64() * 1000.0;
             self.worst_ms = self.worst_ms.max(gap);
             self.gaps.push(gap);
+            self.slow += u32::from(gap > 20.0);
         }
         if std::mem::take(&mut self.first) {
             println!("primeiro quadro");
@@ -222,10 +235,11 @@ impl Canvas {
             let p95 = self.gaps.get(self.gaps.len() * 95 / 100).copied().unwrap_or(0.0);
             self.gaps.clear();
             let title = format!(
-                "Canvas Rust: {:.0} fps, {:.1} ms/frame, pior {:.0} ms, p95 {p95:.1} ms, zoom {:.0}%, {drawn} telas desenhadas",
+                "Canvas Rust: {:.0} fps, {:.1} ms/frame, pior {:.0} ms, p95 {p95:.1} ms, {} acima de 20 ms, zoom {:.0}%, {drawn} telas desenhadas",
                 self.frames as f64 / elapsed,
                 self.frame_ms / self.frames as f64,
                 self.worst_ms,
+                std::mem::take(&mut self.slow),
                 zoom * 100.0
             );
             println!("{title}");
@@ -378,7 +392,8 @@ impl ApplicationHandler for Canvas {
 /// [`board::mosaic_tile`]), rebuilt at most every `MOSAIC_EVERY` while screens load or move, between `LOD` and 100% as full-size textures
 /// rasterized once per visible screen on a background thread (showing the `LOD` texture until it is ready)
 /// and kept for the last `FULL_CACHE` screens, and above 100% by replaying
-/// the display lists. Drag to pan, wheel to pan, Ctrl+wheel or pinch to zoom around the pointer.
+/// the display lists once the camera is still (while it moves, as the full-size textures magnified). New textures
+/// are uploaded within a per-frame budget, the screen keeping a texture already on the GPU meanwhile. Drag to pan, wheel to pan, Ctrl+wheel or pinch to zoom around the pointer.
 /// Given a single folder holding `flow.json`, the board lays its screens out as [`flow`] places them, and
 /// draws its arrows between them, and Shift+drag on a screen moves it (its arrows and the decisions placed below it
 /// follow), storing its new position in the folder's `flow.local.json` on release.
@@ -391,7 +406,8 @@ impl ApplicationHandler for Canvas {
 /// With `CANVAS_DITHER=<n>` the first n screens show the animated dither of an agent at work.
 /// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out (with `CANVAS_ANIMATE=stress` it follows
 /// [`stress_camera`] instead), redrawing as fast as the GPU allows. The fps, frame time,
-/// zoom and screens drawn are printed and shown in the title once per second. A `primeiro quadro` line is printed once the
+/// zoom and screens drawn are printed and shown in the title once per second. With `BLITZ_MAX_FPS=<n>` frames start
+/// at most n times per second. A `primeiro quadro` line is printed once the
 /// first frame is drawn. The wgpu backend and adapter
 /// follow `WGPU_BACKEND` (e.g. `vulkan`) and `WGPU_ADAPTER_NAME`; an unset `WGPU_BACKEND` means the platform's own API.
 fn main() {
@@ -492,7 +508,14 @@ fn main() {
         frame_ms: 0.0,
         worst_ms: 0.0,
         gaps: Vec::new(),
+        slow: 0,
         last_frame: None,
+        frame_interval: std::env::var("BLITZ_MAX_FPS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|fps| *fps > 0.0)
+            .map(|fps| Duration::from_secs_f64(1.0 / fps)),
+        slot: None,
         since: Instant::now(),
         started: Instant::now(),
         first: true,
