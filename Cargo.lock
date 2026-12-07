@@ -312,6 +312,7 @@ dependencies = [
  "blitz-net",
  "blitz-paint",
  "blitz-traits",
+ "image",
  "peniko",
  "reqwest",
  "tokio",
