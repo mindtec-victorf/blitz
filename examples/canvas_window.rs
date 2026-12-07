@@ -100,6 +100,7 @@ struct Canvas {
     frames: u32,
     frame_ms: f64,
     worst_ms: f64,
+    gaps: Vec<f64>,
     last_frame: Option<Instant>,
     since: Instant,
     started: Instant,
@@ -154,7 +155,7 @@ impl Canvas {
     /// Renders one frame of the board with the current camera (fitting the whole board on the first frame) as
     /// [`Engine::paint`] draws it, with the flow and the pins over it, printing how long loading took once every screen
     /// has come in once, then, once per second, prints and shows in the window title the fps, mean frame time, the longest gap
-    /// between two frames, zoom and the number of screens drawn. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
+    /// between two frames, the 95th percentile of those gaps, zoom and the number of screens drawn. With `animate` on, the camera follows a `SWEEP_SECS` sweep from the whole board
     /// down to one screen and back across the board, and the next frame is asked for at once, to measure the
     /// sustained frame rate.
     fn redraw(&mut self) {
@@ -208,15 +209,20 @@ impl Canvas {
         self.frames += 1;
         let now = Instant::now();
         if let Some(last) = self.last_frame.replace(now) {
-            self.worst_ms = self.worst_ms.max((now - last).as_secs_f64() * 1000.0);
+            let gap = (now - last).as_secs_f64() * 1000.0;
+            self.worst_ms = self.worst_ms.max(gap);
+            self.gaps.push(gap);
         }
         if std::mem::take(&mut self.first) {
             println!("primeiro quadro");
         }
         let elapsed = self.since.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
+            self.gaps.sort_by(f64::total_cmp);
+            let p95 = self.gaps.get(self.gaps.len() * 95 / 100).copied().unwrap_or(0.0);
+            self.gaps.clear();
             let title = format!(
-                "Canvas Rust: {:.0} fps, {:.1} ms/frame, pior {:.0} ms, zoom {:.0}%, {drawn} telas desenhadas",
+                "Canvas Rust: {:.0} fps, {:.1} ms/frame, pior {:.0} ms, p95 {p95:.1} ms, zoom {:.0}%, {drawn} telas desenhadas",
                 self.frames as f64 / elapsed,
                 self.frame_ms / self.frames as f64,
                 self.worst_ms,
@@ -485,6 +491,7 @@ fn main() {
         frames: 0,
         frame_ms: 0.0,
         worst_ms: 0.0,
+        gaps: Vec::new(),
         last_frame: None,
         since: Instant::now(),
         started: Instant::now(),
