@@ -1,6 +1,6 @@
 use anyrender::PaintScene;
 use peniko::kurbo::{Affine, Rect};
-use peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality, ImageSampler};
+use peniko::{Blob, BrushRef, Extend, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality, ImageSampler};
 
 const FPS: f64 = 20.0;
 const FRAMES: usize = 80;
@@ -18,7 +18,6 @@ pub enum Style {
 
 pub struct Dither {
     landscape: Vec<ImageData>,
-    portrait: Vec<ImageData>,
 }
 
 /// Pseudo-random value in 0..1 for `n`, the same hash the web canvas uses.
@@ -83,18 +82,18 @@ fn frame(style: Style, w: usize, h: usize, i: usize) -> ImageData {
 
 impl Dither {
     /// Precomputes the overlay shown over a screen while an agent works on it: the 80 frames (20 per second, 4 second
-    /// loop) of `style` in both orientations, 240x150 for landscape screens and 120x240 for portrait ones.
+    /// loop) of `style`, 240x150 each.
     pub fn new(style: Style) -> Self {
         Dither {
             landscape: (0..FRAMES).map(|i| frame(style, 240, 150, i)).collect(),
-            portrait: (0..FRAMES).map(|i| frame(style, 120, 240, i)).collect(),
         }
     }
 }
 
 /// Paints the frame of `dither` due at `secs` seconds over every screen `k` of `rects` (board units) for which
 /// `working(k)` is true and that the camera `cam` = (zoom, left, top) shows in a `view_w` x `view_h` view, stretched over
-/// the whole screen with nearest-neighbour sampling so its cells stay square; portrait screens use the portrait frames.
+/// the screen with nearest-neighbour sampling: the frame keeps its proportions at the screen's width and repeats downwards,
+/// cut at the screen's bottom edge, so cells stay square at any screen height.
 /// Returns how many were painted.
 pub fn draw(painter: &mut impl PaintScene, rects: &[Rect], working: impl Fn(usize) -> bool, dither: &Dither, cam: (f64, f64, f64), view_w: f64, view_h: f64, secs: f64) -> usize {
     let (zoom, px, py) = cam;
@@ -105,10 +104,11 @@ pub fn draw(painter: &mut impl PaintScene, rects: &[Rect], working: impl Fn(usiz
         if !working(k) || x > view_w || y > view_h || x + r.width() * zoom < 0.0 || y + r.height() * zoom < 0.0 {
             continue;
         }
-        let image = if r.height() > r.width() { &dither.portrait[i] } else { &dither.landscape[i] };
-        let sampler = ImageSampler { quality: ImageQuality::Low, ..Default::default() };
-        let scale = Affine::scale_non_uniform(r.width() * zoom / image.width as f64, r.height() * zoom / image.height as f64);
-        painter.draw_image(ImageBrush { image, sampler }, Affine::translate((x, y)) * scale);
+        let image = &dither.landscape[i];
+        let sampler = ImageSampler { quality: ImageQuality::Low, y_extend: Extend::Repeat, ..Default::default() };
+        let scale = Affine::scale(r.width() * zoom / image.width as f64);
+        let shape = Rect::new(0.0, 0.0, r.width() * zoom, r.height() * zoom);
+        painter.fill(Fill::NonZero, Affine::translate((x, y)), BrushRef::Image(ImageBrush { image, sampler }), Some(scale), &shape, anyrender::AntiAliasing::Enabled);
         n += 1;
     }
     n
