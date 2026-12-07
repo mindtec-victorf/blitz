@@ -36,6 +36,7 @@ const UPLOAD_BUDGET: usize = 6 << 20;
 pub const LIVE_ZOOM: f64 = 0.15;
 pub const LIVE_MAX: usize = 4;
 pub const LIVE_FRAME: Duration = Duration::from_millis(50);
+pub const LIVE_FRAME_SMALL: Duration = Duration::from_millis(100);
 const LIVE_LOAD: Duration = Duration::from_secs(5);
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
@@ -423,7 +424,7 @@ pub fn live_piece(rect: Rect, cam: (f64, f64, f64), w: f64, h: f64) -> Option<(f
 
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
 /// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`; then, until stopped, at most once every
-/// `LIVE_FRAME`, resolves its style and layout at the seconds elapsed since it opened, records its paint with [`paint`],
+/// `LIVE_FRAME` (`LIVE_FRAME_SMALL` while the zoom is below `LOD`), resolves its style and layout at the seconds elapsed since it opened, records its paint with [`paint`],
 /// rasterizes on the CPU the part [`live_piece`] finds in sight for the camera and view in `view`, stores it as the
 /// latest frame and calls `wake`. While no part is in sight it only waits.
 pub fn spawn_live(
@@ -443,6 +444,7 @@ pub fn spawn_live(
         while !stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             let View { cam, w, h, .. } = *view.lock().unwrap();
+            let every = if cam.0 < LOD { LIVE_FRAME_SMALL } else { LIVE_FRAME };
             if let Some((scale, piece)) = live_piece(rect, cam, w, h) {
                 doc.as_mut().resolve(start.elapsed().as_secs_f64());
                 let scene = paint(&mut doc, size);
@@ -450,7 +452,7 @@ pub fn spawn_live(
                 *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (piece.0, piece.1) }));
                 wake();
             }
-            std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));
+            std::thread::sleep(every.saturating_sub(began.elapsed()));
         }
     });
     live
