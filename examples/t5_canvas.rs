@@ -29,7 +29,7 @@ fn bench<R: ImageRenderer>(
         let cam = sweep_camera(i as f64 / frames as f64, bw, bh, VW as f64, VH as f64);
         let t = Instant::now();
         let mut drawn = 0;
-        let texture = |k: usize| lod.filter(|_| cam.0 <= LOD).map(|t| (&t[k], LOD, (0, 0)));
+        let texture = |k: usize| lod.filter(|_| cam.0 <= LOD).map(|t| (anyfeedback_board::Tex::Image(&t[k]), LOD, (0, 0)));
         r.render_to_vec(|p| drawn = draw_board(p, &origins, texture, |k| scenes.get(k), cam, VW as f64, VH as f64), &mut buf);
         times.push(t.elapsed().as_secs_f64() * 1000.0);
         drawn_total += drawn;

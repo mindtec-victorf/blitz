@@ -216,16 +216,133 @@ pub fn cut(image: &ImageData, piece: (u32, u32, u32, u32)) -> ImageData {
     rgba(buf, w, h)
 }
 
+/// `top` composited over `under`, both straight-alpha colors.
+fn over(top: Color, under: Color) -> Color {
+    let (t, u) = (top.components, under.components);
+    let a = t[3] + u[3] * (1.0 - t[3]);
+    if a <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let mix = |i: usize| (t[i] * t[3] + u[i] * u[3] * (1.0 - t[3])) / a;
+    Color::new([mix(0), mix(1), mix(2), a])
+}
+
+/// For each strip of `BAND` CSS px rows of a page of `size` (width, height) CSS px whose display list is `scene`, the
+/// last one cut at the page's bottom: the opaque color the strip shows when everything drawn over it is a solid-color
+/// fill of an axis-aligned rectangle spanning the strip's whole width and height (the page backgrounds), composited in
+/// order; none when anything else (text, a stroke, a shadow, a gradient, an image, a layer with a filter, a fill not
+/// covering the whole strip) reaches into it, or when the result is not opaque.
+pub fn blank_strips(scene: &Scene, size: (f64, f64)) -> Vec<Option<Color>> {
+    use anyrender::recording::RenderCommand as C;
+    use peniko::kurbo::Shape;
+    let band = BAND as f64;
+    let mut strips = vec![Some(Color::TRANSPARENT); (size.1 / band).ceil() as usize];
+    let strip = |i: usize| {
+        Rect::new(
+            0.0,
+            i as f64 * band,
+            size.0,
+            ((i + 1) as f64 * band).min(size.1),
+        )
+    };
+    for command in &scene.commands {
+        let (bbox, solid) = match command {
+            C::Fill(f) => {
+                let bbox = f.transform.transform_rect_bbox(f.shape.bounding_box());
+                let [_, b, c, _, _, _] = f.transform.as_coeffs();
+                let shape = f.shape.bounding_box();
+                let rect = b == 0.0
+                    && c == 0.0
+                    && (f.shape.area().abs() - shape.area()).abs() <= 1e-3 * shape.area();
+                let color = match &f.brush {
+                    anyrender::Paint::Solid(color) if rect => Some(*color),
+                    _ => None,
+                };
+                (bbox, color)
+            }
+            C::Stroke(s) => {
+                let bbox = s
+                    .shape
+                    .bounding_box()
+                    .inflate(s.style.width * 2.0, s.style.width * 2.0);
+                (s.transform.transform_rect_bbox(bbox), None)
+            }
+            C::GlyphRun(g) => {
+                let Some(first) = g.glyphs.first() else {
+                    continue;
+                };
+                let start = Rect::new(
+                    first.x as f64,
+                    first.y as f64,
+                    first.x as f64,
+                    first.y as f64,
+                );
+                let bbox = g
+                    .glyphs
+                    .iter()
+                    .fold(start, |r, gl| r.union_pt((gl.x as f64, gl.y as f64)));
+                let pad = g.font_size as f64 * 2.0;
+                (
+                    g.transform.transform_rect_bbox(bbox.inflate(pad, pad)),
+                    None,
+                )
+            }
+            C::BoxShadow(b) => {
+                let pad = b.spread.abs() + 3.0 * b.std_dev + 1.0;
+                let bbox = (b.box_shape.rect + b.offset).inflate(pad, pad);
+                (b.transform.transform_rect_bbox(bbox), None)
+            }
+            C::PushLayer(l) if l.filter.is_some() || l.backdrop_filter.is_some() => {
+                (l.transform.transform_rect_bbox(l.clip.bounding_box()), None)
+            }
+            _ => continue,
+        };
+        if bbox.y1 < 0.0 || bbox.y0 > size.1 || bbox.x1 < 0.0 || bbox.x0 > size.0 {
+            continue;
+        }
+        let first = (bbox.y0.max(0.0) / band).floor() as usize;
+        let last = ((bbox.y1 / band).ceil() as usize).min(strips.len());
+        for (i, state) in strips.iter_mut().enumerate().take(last).skip(first) {
+            let area = strip(i);
+            let covers = bbox.x0 <= area.x0
+                && bbox.y0 <= area.y0
+                && bbox.x1 >= area.x1
+                && bbox.y1 >= area.y1;
+            *state = match (solid, *state) {
+                (Some(color), Some(under)) if covers => Some(over(color, under)),
+                _ if bbox.intersect(area).area() <= 0.0 && !covers => *state,
+                _ => None,
+            };
+        }
+    }
+    strips
+        .into_iter()
+        .map(|c| c.filter(|c| c.components[3] >= 1.0))
+        .collect()
+}
+
+/// The solid color of the piece of a page covering `area` (CSS px), given the page's [`blank_strips`] `strips`: the
+/// color every strip `area` reaches shows, when they all show the same one.
+fn solid_color(strips: &[Option<Color>], area: Rect) -> Option<Color> {
+    let band = BAND as f64;
+    let first = (area.y0.max(0.0) / band).floor() as usize;
+    let last = ((area.y1 / band).ceil() as usize).clamp(first + 1, strips.len().max(first + 1));
+    let mut colors = strips.get(first..last)?.iter();
+    let color = (*colors.next()?)?;
+    colors.all(|c| *c == Some(color)).then_some(color)
+}
+
 pub struct Baked {
     pub scene: Arc<Scene>,
     pub size: (f64, f64),
     pub tiny: ImageData,
     pub bands: Vec<ImageData>,
+    pub blank: Vec<Option<Color>>,
 }
 
 /// Settles `doc`, a page of `size` (width, height) CSS px, with [`settle`], records its paint with [`paint`] and
-/// rasterizes its `TINY` texture, returning the display list as `scene`, the texture as `tiny` and its [`pieces`] as
-/// `bands`.
+/// rasterizes its `TINY` texture, returning the display list as `scene`, the texture as `tiny`, its [`pieces`] as
+/// `bands` and the page's [`blank_strips`] as `blank`.
 pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
     settle(doc);
     let scene = paint(doc, size);
@@ -236,6 +353,7 @@ pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
             .map(|p| cut(&tiny, p))
             .collect(),
         tiny,
+        blank: blank_strips(&scene, size),
         scene: Arc::new(scene),
         size,
     }
@@ -400,9 +518,16 @@ pub fn visible(rects: &[Rect], cam: (f64, f64, f64), view_w: f64, view_h: f64) -
         .collect()
 }
 
-/// A piece of a screen's texture to draw: the image, the scale the texture was rasterized at and the pixel of the
-/// texture the image's top-left corner is.
-pub type Piece<'a> = (&'a ImageData, f64, (u32, u32));
+/// What covers a piece of a screen's texture: an image of its pixels, or a solid color over (width, height) pixels.
+#[derive(Clone, Copy)]
+pub enum Tex<'a> {
+    Image(&'a ImageData),
+    Solid(Color, (u32, u32)),
+}
+
+/// A piece of a screen's texture to draw: what covers it, the scale the texture was rasterized at and the pixel of the
+/// texture the piece's top-left corner is.
+pub type Piece<'a> = (Tex<'a>, f64, (u32, u32));
 
 /// Draws every screen, in its box `rects[k]`, visible in a `view_w` x `view_h` view for camera `(zoom, pan_x, pan_y)`
 /// over `background` (when given): as the pieces `texture(k)` returns for it, in that order, else by replaying the
@@ -426,14 +551,25 @@ pub fn draw_board<'a, I: IntoIterator<Item = Piece<'a>>>(
         let r = rects[k];
         let at = Affine::translate(((r.x0 - px) * zoom, (r.y0 - py) * zoom));
         let mut drawn = false;
-        for (image, scale, (x, y)) in texture(k) {
-            painter.draw_image(
-                ImageBrush {
-                    image,
-                    sampler: Default::default(),
-                },
-                at * Affine::scale(zoom / scale) * Affine::translate((x as f64, y as f64)),
-            );
+        for (tex, scale, (x, y)) in texture(k) {
+            let place = at * Affine::scale(zoom / scale) * Affine::translate((x as f64, y as f64));
+            match tex {
+                Tex::Image(image) => painter.draw_image(
+                    ImageBrush {
+                        image,
+                        sampler: Default::default(),
+                    },
+                    place,
+                ),
+                Tex::Solid(color, (w, h)) => painter.fill(
+                    Fill::NonZero,
+                    place,
+                    color,
+                    None,
+                    &Rect::new(0.0, 0.0, w as f64, h as f64),
+                    anyrender::AntiAliasing::Enabled,
+                ),
+            }
             drawn = true;
         }
         if drawn {
@@ -846,11 +982,12 @@ impl Engine {
     /// the scale [`tier`] picks for the zoom [`texture_zoom`] gives for the time the camera has been still (calling `wake`
     /// once that time reaches `SETTLE`, so a camera that stops above 100% gets a frame that replays the display lists):
     /// above 100% by replaying its display list; otherwise as the [`pieces`] of its texture at that scale that meet the
-    /// view. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
+    /// view. A piece whose page area [`blank_strips`] finds blank is drawn as a solid fill of its color, never
+    /// rasterized. A piece in the cache is drawn when [`affordable`] allows it (calling `wake` when one was put off); a piece
     /// missing from the cache is queued for the bakers, those in view first, unless one is baking it. Pieces within a
     /// quarter of the view's size around it are queued and kept too. Where a piece in view is not drawn, the pieces of
     /// the nearest scale (the larger on a tie) that are all cached and on the GPU are drawn under it, or else the screen's
-    /// `TINY` pieces. Finally the cache drops the least recently used pieces not used this frame while it holds more than
+    /// `TINY` pieces that [`affordable`] allows; a screen left with nothing to draw shows as a white page. Finally the cache drops the least recently used pieces not used this frame while it holds more than
     /// `BAND_BUDGET` bytes. Returns how many screens are in view.
     pub fn paint(
         &mut self,
@@ -956,19 +1093,26 @@ impl Engine {
             let mut draw = Vec::new();
             let mut under = Vec::new();
             for (p, (piece, area)) in layout(t).into_iter().enumerate() {
+                let local = area;
                 let area = area + origin;
                 if !meets(area, near) {
                     continue;
                 }
                 let key = (k, t, p);
                 let in_view = meets(area, view);
+                if let Some(color) = solid_color(&screen.blank, local) {
+                    if in_view {
+                        draw.push((t, p, (piece.0, piece.1), Some((color, (piece.2, piece.3)))));
+                    }
+                    continue;
+                }
                 if let Some((image, used)) = self.bands.get_mut(&key) {
                     *used = self.frame;
                     if !in_view {
                         continue;
                     }
                     if affordable(image, &mut self.resident, &mut spent) {
-                        draw.push((t, p, (piece.0, piece.1)));
+                        draw.push((t, p, (piece.0, piece.1), None));
                         continue;
                     }
                     behind = true;
@@ -996,11 +1140,11 @@ impl Engine {
                         .into_iter()
                         .enumerate()
                         .filter(|(_, (_, a))| meets(*a, gap))
-                        .map(|(q, (piece, _))| (u, q, (piece.0, piece.1)))
+                        .map(|(q, (piece, _))| (u, q, (piece.0, piece.1), None))
                         .collect();
                     cover
                         .iter()
-                        .all(|&(u, q, _)| {
+                        .all(|&(u, q, _, _)| {
                             bands
                                 .get(&(k, u, q))
                                 .is_some_and(|(i, _)| resident.contains(&i.data.id()))
@@ -1012,7 +1156,7 @@ impl Engine {
                         .into_iter()
                         .enumerate()
                         .filter(|(_, (_, a))| meets(*a, gap))
-                        .map(|(q, (piece, _))| (0, q, (piece.0, piece.1)))
+                        .map(|(q, (piece, _))| (0, q, (piece.0, piece.1), None))
                         .collect()
                 });
                 for s in stand_in {
@@ -1021,22 +1165,19 @@ impl Engine {
                     }
                 }
             }
-            for &(u, q, _) in &under {
-                match u {
-                    0 => {
-                        let image = &screen.bands[q];
-                        if !self.resident.contains(&image.data.id()) {
-                            spent += image.data.len();
-                            self.resident.insert(image.data.id());
-                        }
-                    }
-                    _ => {
-                        if let Some((_, used)) = self.bands.get_mut(&(k, u, q)) {
-                            *used = self.frame;
-                        }
-                    }
+            under.retain(|&(u, q, _, _)| match u {
+                0 => {
+                    let fits = affordable(&screen.bands[q], &mut self.resident, &mut spent);
+                    behind |= !fits;
+                    fits
                 }
-            }
+                _ => {
+                    if let Some((_, used)) = self.bands.get_mut(&(k, u, q)) {
+                        *used = self.frame;
+                    }
+                    true
+                }
+            });
             under.extend(draw);
             plan.insert(k, under);
         }
@@ -1052,15 +1193,20 @@ impl Engine {
         }
         let (screens, bands) = (&self.screens, &self.bands);
         let texture = |k: usize| {
-            plan.get(&k).into_iter().flatten().map(move |&(t, p, at)| {
-                let image = match t {
-                    0 => &screens[k].as_ref().unwrap().bands[p],
-                    _ => &bands[&(k, t, p)].0,
-                };
-                (image, SCALES[t], at)
-            })
+            plan.get(&k)
+                .into_iter()
+                .flatten()
+                .map(move |&(t, p, at, solid)| {
+                    let tex = match (t, solid) {
+                        (_, Some((color, size))) => Tex::Solid(color, size),
+                        (0, None) => Tex::Image(&screens[k].as_ref().unwrap().bands[p]),
+                        _ => Tex::Image(&bands[&(k, t, p)].0),
+                    };
+                    (tex, SCALES[t], at)
+                })
         };
-        let scene = |k: usize| screens[k].as_ref().map(|s| &*s.scene);
+        let replay = tier(pick).is_none();
+        let scene = |k: usize| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene);
         let shown = draw_board(
             painter,
             &self.rects,
@@ -1273,7 +1419,7 @@ mod tests {
             };
             anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
                 |p| {
-                    let texture = |_| images.iter().map(|(i, at)| (i, scale, *at));
+                    let texture = |_| images.iter().map(|(i, at)| (Tex::Image(i), scale, *at));
                     draw_board(
                         p,
                         &rects,
@@ -1323,6 +1469,70 @@ mod tests {
             "bottom of a 1440x20000 screen is not drawn"
         );
         assert!(row(190).chunks(4).all(|px| px[..3] == [0, 0, 0]));
+    }
+
+    /// Strips reached only by full-width solid fills are blank in their composited color; a strip with a smaller fill
+    /// or a stroke is not, and a piece over blank strips of one color is solid and matches its rasterized pixels.
+    #[test]
+    fn blank_strips_skip_the_background() {
+        let size = (300.0, 5000.0);
+        let aa = anyrender::AntiAliasing::Enabled;
+        let gray = Color::from_rgb8(240, 241, 242);
+        let mut scene = Scene::new();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(0.0, 0.0, size.0, size.1),
+            aa,
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            gray,
+            None,
+            &Rect::new(0.0, 0.0, size.0, size.1),
+            aa,
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &Rect::new(10.0, 100.0, 50.0, 140.0),
+            aa,
+        );
+        let line = peniko::kurbo::Line::new((0.0, 3000.0), (300.0, 3000.0));
+        scene.stroke(
+            &peniko::kurbo::Stroke::new(1.0),
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &line,
+            aa,
+        );
+        let strips = blank_strips(&scene, size);
+        assert_eq!(strips.len(), 5);
+        assert_eq!(strips[0], None);
+        assert_eq!(strips[1], Some(gray));
+        assert_eq!(strips[2], None);
+        assert_eq!(strips[4], Some(gray));
+        let piece = pieces_at(size, LOD)[1];
+        assert_eq!(solid_color(&strips, piece.1), None);
+        let piece = pieces_at(size, 1.0)[1];
+        assert_eq!(solid_color(&strips, piece.1), None);
+        let piece = pieces_at(size, 1.0)[3];
+        let color = solid_color(&strips, piece.1).unwrap();
+        let pixels = bake_piece(&scene, 1.0, piece.0);
+        let rgba = color.to_rgba8();
+        assert!(
+            pixels
+                .data
+                .data()
+                .chunks(4)
+                .all(|px| px == [rgba.r, rgba.g, rgba.b, rgba.a])
+        );
     }
 
     /// Only the screens whose boxes meet the view are visible.
