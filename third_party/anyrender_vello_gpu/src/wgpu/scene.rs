@@ -7,7 +7,7 @@ use anyrender::{
 };
 use glifo::FontEmbolden;
 use kurbo::{Affine, Diagonal2, Rect, Shape, Stroke};
-use peniko::{BlendMode, Color, Compose, Fill, FontData, ImageBrush, ImageData, Mix, StyleRef};
+use peniko::{BlendMode, Color, Compose, Fill, FontData, ImageBrush, ImageData, ImageFormat, Mix, StyleRef};
 use rustc_hash::FxHashSet;
 use vello_common::{
     TextureId,
@@ -219,18 +219,28 @@ impl<'a> ImageManager<'a> {
             return Some(cached);
         };
 
-        // Convert ImageData to Pixmap
-        let ImageSource::Pixmap(pixmap) = ImageSource::from_peniko_image_data(image) else {
-            unreachable!(); // ImageSource::from_peniko_image_data always returns a Pixmap
+        let converted;
+        let (bytes, width, height, may_have_transparency) = if image.format == ImageFormat::Rgba8 {
+            (image.data.data(), image.width, image.height, true)
+        } else {
+            let ImageSource::Pixmap(pixmap) = ImageSource::from_peniko_image_data(image) else {
+                unreachable!(); // ImageSource::from_peniko_image_data always returns a Pixmap
+            };
+            converted = pixmap;
+            (
+                converted.data_as_u8_slice(),
+                u32::from(converted.width()),
+                u32::from(converted.height()),
+                converted.may_have_transparency(),
+            )
         };
-        let may_have_transparency = pixmap.may_have_transparency();
 
         // Upload the pixmap to its own texture.
         let texture = self.device.create_texture(&TextureDescriptor {
             label: Some("AnyRender uploaded image"),
             size: Extent3d {
-                width: u32::from(pixmap.width()),
-                height: u32::from(pixmap.height()),
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -247,15 +257,15 @@ impl<'a> ImageManager<'a> {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            pixmap.data_as_u8_slice(),
+            bytes,
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * u32::from(pixmap.width())),
-                rows_per_image: Some(u32::from(pixmap.height())),
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
             },
             Extent3d {
-                width: u32::from(pixmap.width()),
-                height: u32::from(pixmap.height()),
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
