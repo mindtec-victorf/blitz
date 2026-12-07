@@ -518,6 +518,7 @@ pub struct Engine {
     tiles: HashMap<(i64, i64), ImageData>,
     stale: HashSet<(i64, i64)>,
     mosaic_at: Instant,
+    mosaic_wake: bool,
     full: HashMap<usize, ImageData>,
     full_order: VecDeque<usize>,
     pending: HashSet<usize>,
@@ -581,6 +582,7 @@ impl Engine {
             view,
             tiles: HashMap::new(),
             mosaic_at: Instant::now(),
+            mosaic_wake: false,
             full: HashMap::new(),
             full_order: VecDeque::new(),
             pending: HashSet::new(),
@@ -687,7 +689,7 @@ impl Engine {
     /// the camera and view on to the loaders (letting them start), and stores the screens they have finished, replacing
     /// the earlier version and full-size texture of a screen sent again. At or below `TINY` zoom the board is drawn as
     /// its mosaic after rebuilding the tiles that changed (at most every `MOSAIC_EVERY`, but at once when there are none
-    /// yet); otherwise each visible screen as [`draw_board`] draws it with the texture [`Baked::texture`] picks, using the
+    /// yet; a rebuild put off calls the engine's `wake` once it is due); otherwise each visible screen as [`draw_board`] draws it with the texture [`Baked::texture`] picks, using the
     /// full-size textures [`Engine::cache_full`] keeps between `LOD` and 100%. Returns how many screens are in view.
     pub fn paint(
         &mut self,
@@ -726,6 +728,16 @@ impl Engine {
                     );
                 }
                 self.mosaic_at = Instant::now();
+                self.mosaic_wake = false;
+            } else if !self.stale.is_empty() && !std::mem::replace(&mut self.mosaic_wake, true) {
+                let (wake, wait) = (
+                    self.wake.clone(),
+                    MOSAIC_EVERY.saturating_sub(self.mosaic_at.elapsed()),
+                );
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    wake();
+                });
             }
             draw_mosaic(painter, &self.tiles, cam, view_w, view_h, self.background);
             return visible(&self.rects, cam, view_w, view_h).len();
