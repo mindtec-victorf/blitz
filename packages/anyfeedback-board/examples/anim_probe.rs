@@ -1,7 +1,7 @@
 use anyfeedback_board::anyrender::{self, PaintScene, RenderContext, ResourceId, Scene};
 use anyfeedback_board::{bake_piece, damage, open, paint_within};
 use anyfeedback_board::anyrender::recording::RenderCommand;
-use anyrender_vello_gpu::quads::{Quad, QuadRenderer, Source, quads};
+use anyrender_vello_gpu::quads::{Quad, QuadRenderer, Source, glass, quads};
 use anyrender_vello_gpu::stamp::{bounds, normalize};
 use anyrender_vello_gpu::{ExternalTextures, ImageCache, ImageManager, VelloGpuScenePainter};
 use peniko::kurbo::{Affine, Point, Rect, Shape, Vec2};
@@ -158,22 +158,6 @@ impl Blur {
         pass(&a, &b.create_view(&Default::default()), [1.0, 0.0], [0.0, 0.0], Rect::new(0.0, 0.0, aw as f64, ah as f64), false);
         let r = rect.round().intersect(area);
         pass(&b, screen, [0.0, 1.0], [-area.x0 as f32, -area.y0 as f32], r, matrix.is_some());
-    }
-}
-
-/// The standard deviation and color matrix of `filter` when it is a Gaussian blur, optionally followed by one color
-/// matrix (CSS `blur()` and `blur() saturate()`), or none for any other filter.
-fn glass(filter: &anyrender::Filter) -> Option<(f32, Option<[f32; 20]>)> {
-    use anyrender::filters::FilterEffect as E;
-    let nodes = filter.nodes();
-    let sigma = match &nodes.first()?.effect {
-        E::GaussianBlur(b) => b.std_deviation_x,
-        _ => return None,
-    };
-    match nodes.get(1).map(|n| &n.effect) {
-        None => Some((sigma, None)),
-        Some(E::ColorMatrix(m)) if nodes.len() == 2 => Some((sigma, Some(m.0))),
-        _ => None,
     }
 }
 

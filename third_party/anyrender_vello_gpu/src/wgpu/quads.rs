@@ -10,6 +10,7 @@ pub enum Source {
     Solid,
     Resource(ResourceId),
     Image(ImageData),
+    Backdrop { sigma: f32, radius: f32, matrix: Option<[f32; 20]> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +29,10 @@ pub struct Quad {
 /// a brush transform of any kind. `rect` is the quad on the screen, intersected with the rectangle clips open around it
 /// (`PushClipLayer`, or `PushLayer` with normal blending, full opacity and no filter, whose clip is such a rectangle);
 /// `uv` maps a screen point to a point of the image in pixels; `color` is the premultiplied color, or the image's alpha
-/// in every channel. Fills that end up empty are left out.
+/// in every channel. Fills that end up empty are left out. A `PushLayer` with normal blending, full opacity, no filter, a
+/// backdrop filter [`glass`] accepts, a transform without rotation or skew and a clip [`rounded`] accepts becomes a
+/// `Source::Backdrop` quad over its clip on the screen (intersected with the clips open around it), with the blur's
+/// standard deviation and the corner radius in screen pixels, and its clip is open until its `PopLayer`.
 pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
     let mut clips: Vec<Rect> = Vec::new();
     let mut out = Vec::new();
@@ -39,8 +43,26 @@ pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
                 let r = screen(c.transform, r)?;
                 clips.push(clips.last().map_or(r, |top| top.intersect(r)));
             }
+            RenderCommand::PushLayer(l) if l.backdrop_filter.is_some() => {
+                if l.alpha != 1.0 || l.blend != BlendMode::default() || l.filter.is_some() || !axis_aligned(l.transform) {
+                    return None;
+                }
+                let (sigma, matrix) = glass(l.backdrop_filter.as_deref()?)?;
+                let (clip, radius) = rounded(&l.clip)?;
+                let [a, _, _, d, _, _] = l.transform.as_coeffs();
+                let scale = (a * d).abs().sqrt();
+                let mut r = screen(l.transform, clip)?;
+                if let Some(top) = clips.last() {
+                    r = r.intersect(*top);
+                }
+                clips.push(r);
+                if r.width() > 0.0 && r.height() > 0.0 {
+                    let source = Source::Backdrop { sigma: sigma * scale as f32, radius: (radius * scale) as f32, matrix };
+                    out.push(Quad { source, nearest: false, rect: r, uv: Affine::IDENTITY, color: [0.0; 4] });
+                }
+            }
             RenderCommand::PushLayer(l) => {
-                if l.alpha != 1.0 || l.blend != BlendMode::default() || l.filter.is_some() || l.backdrop_filter.is_some() {
+                if l.alpha != 1.0 || l.blend != BlendMode::default() || l.filter.is_some() {
                     return None;
                 }
                 let r = screen(l.transform, single(&rects(&l.clip)?)?)?;
@@ -88,6 +110,74 @@ pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
         }
     }
     clips.is_empty().then_some(out)
+}
+
+/// The standard deviation and color matrix of `filter` when it is a Gaussian blur, optionally followed by one color
+/// matrix (CSS `blur()` and `blur() saturate()`), or none for any other filter.
+pub fn glass(filter: &anyrender::filters::Filter) -> Option<(f32, Option<[f32; 20]>)> {
+    use anyrender::filters::FilterEffect as E;
+    let nodes = filter.nodes();
+    let sigma = match &nodes.first()?.effect {
+        E::GaussianBlur(b) => b.std_deviation_x,
+        _ => return None,
+    };
+    match nodes.get(1).map(|n| &n.effect) {
+        None => Some((sigma, None)),
+        Some(E::ColorMatrix(m)) if nodes.len() == 2 => Some((sigma, Some(m.0))),
+        _ => None,
+    }
+}
+
+/// The rectangle and corner radius of `path` when it is one rectangle (radius 0) or one rectangle with the same
+/// radius at every corner: the radius is the smallest distance from a corner, along its edge, of a segment end lying on
+/// an edge, and every segment end must lie on the rounded rectangle's outline within 1% of the radius (at least
+/// 0.01 px). `None` for any other shape.
+fn rounded(path: &kurbo::BezPath) -> Option<(Rect, f64)> {
+    if let Some(r) = rects(path).as_deref().and_then(single) {
+        return Some((r, 0.0));
+    }
+    let b = kurbo::Shape::bounding_box(path);
+    let mut ends: Vec<Point> = Vec::new();
+    let mut moves = 0;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                moves += 1;
+                ends.push(p);
+            }
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => ends.push(p),
+            PathEl::ClosePath => {}
+        }
+    }
+    if moves != 1 || b.width() <= 0.0 || b.height() <= 0.0 {
+        return None;
+    }
+    let eps = 1e-6;
+    let radius = ends
+        .iter()
+        .filter_map(|p| {
+            let along_y = || (p.y - b.y0).min(b.y1 - p.y);
+            let along_x = || (p.x - b.x0).min(b.x1 - p.x);
+            if (p.x - b.x0).abs() < eps || (p.x - b.x1).abs() < eps {
+                Some(along_y())
+            } else if (p.y - b.y0).abs() < eps || (p.y - b.y1).abs() < eps {
+                Some(along_x())
+            } else {
+                None
+            }
+        })
+        .filter(|d| *d > eps)
+        .fold(f64::INFINITY, f64::min);
+    if !radius.is_finite() {
+        return None;
+    }
+    let (c, half) = (b.center(), (b.width() / 2.0, b.height() / 2.0));
+    let outline = |p: &Point| {
+        let q = ((p.x - c.x).abs() - (half.0 - radius), (p.y - c.y).abs() - (half.1 - radius));
+        (q.0.max(0.0).hypot(q.1.max(0.0)) + q.0.max(q.1).min(0.0) - radius).abs()
+    };
+    let tolerance = (radius * 0.01).max(0.01);
+    ends.iter().all(|p| outline(p) <= tolerance).then_some((b, radius))
 }
 
 /// Whether `quality`, `x` and `y` can be sampled by a quad: `Some(true)` for nearest sampling (low quality),
@@ -328,6 +418,7 @@ impl QuadRenderer {
         for q in quads {
             let tex = match &q.source {
                 Source::Solid => self.white.clone(),
+                Source::Backdrop { .. } => continue,
                 Source::Resource(id) => match views.get(id) {
                     Some(v) => v.clone(),
                     None => continue,
@@ -424,5 +515,77 @@ impl QuadRenderer {
             pass.draw(first..first + count, 0..1);
             first += count;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyrender::filters::{Filter, FilterEffect};
+    use anyrender::recording::{FillCommand, LayerCommand};
+    use kurbo::{RoundedRect, Shape};
+    use peniko::{Color, Fill};
+    use std::sync::Arc;
+
+    fn layer(clip: kurbo::BezPath, transform: Affine, backdrop: Filter) -> RenderCommand {
+        RenderCommand::PushLayer(LayerCommand {
+            fill: Fill::NonZero,
+            blend: BlendMode::default(),
+            alpha: 1.0,
+            transform,
+            clip,
+            filter: None,
+            backdrop_filter: Some(Arc::new(backdrop)),
+        })
+    }
+
+    fn fill(r: Rect, transform: Affine) -> RenderCommand {
+        RenderCommand::Fill(FillCommand {
+            fill: Fill::NonZero,
+            transform,
+            brush: Paint::Solid(Color::from_rgba8(255, 255, 255, 128)),
+            brush_transform: None,
+            shape: r.to_path(0.1),
+            anti_aliasing: anyrender::AntiAliasing::Enabled,
+        })
+    }
+
+    #[test]
+    fn a_glass_layer_becomes_a_backdrop_step() {
+        let t = Affine::scale(0.25);
+        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let frost = Filter::linear_list([FilterEffect::blur(16.0), FilterEffect::saturate(1.8)], area);
+        let commands = vec![
+            layer(RoundedRect::new(10.0, 10.0, 110.0, 60.0, 8.0).to_path(0.1), t, frost),
+            fill(Rect::new(20.0, 20.0, 40.0, 40.0), t),
+            RenderCommand::PopLayer,
+        ];
+        let list = quads(&commands).expect("quads");
+        assert_eq!(list.len(), 2);
+        match &list[0].source {
+            Source::Backdrop { sigma, radius, matrix } => {
+                assert!((sigma - 4.0).abs() < 1e-4);
+                assert!((radius - 2.0).abs() < 1e-3);
+                assert!(matrix.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        let r = list[0].rect;
+        assert!((r.x0 - 2.5).abs() < 1e-6 && (r.y0 - 2.5).abs() < 1e-6 && (r.x1 - 27.5).abs() < 1e-6 && (r.y1 - 15.0).abs() < 1e-6, "{r:?}");
+        assert_eq!(list[1].rect, Rect::new(5.0, 5.0, 10.0, 10.0));
+    }
+
+    #[test]
+    fn a_glass_with_another_filter_or_shape_is_not_quads() {
+        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let only_matrix = vec![layer(Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1), Affine::IDENTITY, Filter::single(FilterEffect::saturate(2.0), area)), RenderCommand::PopLayer];
+        assert!(quads(&only_matrix).is_none());
+        let mut tri = kurbo::BezPath::new();
+        tri.move_to((0.0, 0.0));
+        tri.line_to((50.0, 0.0));
+        tri.line_to((0.0, 50.0));
+        tri.close_path();
+        let triangle = vec![layer(tri, Affine::IDENTITY, Filter::single(FilterEffect::blur(4.0), area)), RenderCommand::PopLayer];
+        assert!(quads(&triangle).is_none());
     }
 }
