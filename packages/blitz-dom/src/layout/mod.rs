@@ -175,6 +175,53 @@ impl DerefMut for LayoutPassState<'_> {
 }
 
 impl BaseDocument {
+    /// Returns the content width Chrome gives a single-line text `input` of `size` characters (its `size` attribute,
+    /// 20 by default) in the element's font: `size` times the rounded character width, plus the rounded width of the
+    /// font's bounding box (`head` xMax − xMin) minus that character width. The character width is the advance of
+    /// "x" on Windows and the `OS/2` average character width elsewhere; when the font has no `OS/2` average width the
+    /// bounding box term is left out. Returns `None` for any other element, or when the element has no style or no
+    /// font renders "x".
+    fn text_control_width(&mut self, node_id: DomNodeId) -> Option<f32> {
+        let node = &self.nodes[node_id];
+        let element = node.element_data()?;
+        if element.name.local != local_name!("input")
+            || !matches!(
+                element.attr(local_name!("type")),
+                None | Some("text" | "password" | "email" | "tel" | "url" | "search")
+            )
+        {
+            return None;
+        }
+        let size = element
+            .attr(local_name!("size"))
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(20.0);
+        let style = crate::text::parley::stylo_to_parley::style(node_id, &**node.primary_styles()?);
+        let mut font_ctx = self.font_ctx.lock().unwrap();
+        let mut builder = self.layout_ctx.style_run_builder(&mut font_ctx, 1.0, false);
+        let index = builder.push_style(style, None);
+        builder.push_style_run(index, 0..1);
+        let mut layout = builder.build("x");
+        layout.break_all_lines(None);
+        let line = layout.lines().next()?;
+        let run = line.runs().next()?;
+        let font = run.font();
+        let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+        use skrifa::raw::TableProvider as _;
+        let head = font_ref.head().ok()?;
+        let scale = run.font_size() / f32::from(head.units_per_em().max(1));
+        let avg = font_ref
+            .os2()
+            .ok()
+            .map(|os2| f32::from(os2.x_avg_char_width()) * scale)
+            .filter(|avg| *avg > 0.0);
+        let char_width = if cfg!(windows) { run.advance() } else { avg? }.round();
+        let bbox = (f32::from(head.x_max()) - f32::from(head.x_min())) * scale;
+        let extra = avg.map_or(0.0, |_| bbox.round() - char_width);
+        Some(char_width * size + extra)
+    }
+
     /// Recursively clear hoisted child lists for this node and its subtree,
     /// including anonymous blocks and pseudo-elements.
     pub(crate) fn clear_subtree_hoisted_children(&self, node_id: DomNodeId) {
@@ -281,6 +328,7 @@ impl LayoutPassState<'_> {
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
+        let control_width = self.text_control_width(dom_node_id(node_id));
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
@@ -418,11 +466,7 @@ impl LayoutPassState<'_> {
                                 &node.layout_style(),
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
-                                    width: match inputs.available_space.width {
-                                        AvailableSpace::Definite(limit) => limit.min(300.0),
-                                        AvailableSpace::MinContent => 0.0,
-                                        AvailableSpace::MaxContent => 300.0,
-                                    },
+                                    width: control_width.unwrap_or(300.0),
                                     height: resolved_line_height.unwrap_or(16.0),
                                 },
                             );
