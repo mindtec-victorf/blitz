@@ -464,6 +464,7 @@ name = "anyrender_vello_gpu"
 version = "0.12.0"
 dependencies = [
  "anyrender",
+ "bytemuck",
  "debug_timer 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures-channel",
  "glifo",
