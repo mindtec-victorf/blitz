@@ -100,7 +100,19 @@ pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
                     return None;
                 }
                 let uv = image_from_local * f.transform.inverse();
-                for r in rects(&f.shape)? {
+                let Some(boxes) = rects(&f.shape) else {
+                    let (Source::Solid, Some((local, radius))) = (&source, rounded(&f.shape)) else {
+                        return None;
+                    };
+                    let shadow = screen(f.transform, local)?;
+                    let radius = (radius * f.transform.as_coeffs()[0].abs()) as f32;
+                    let r = clips.last().map_or(shadow, |c| shadow.intersect(*c));
+                    if r.width() > 0.0 && r.height() > 0.0 {
+                        out.push(Quad { source: Source::Shadow { shadow, radius, sigma: 0.0, cut: None }, nearest, rect: r, uv, color });
+                    }
+                    continue;
+                };
+                for r in boxes {
                     let mut r = screen(f.transform, r)?;
                     if let Some(clip) = clips.last() {
                         r = r.intersect(*clip);
@@ -1067,6 +1079,29 @@ mod tests {
         let unclipped = quads(&[shadow(anyrender::BoxShadowKind::OutsetUnclipped, 10.0)]).expect("quads");
         assert!(matches!(unclipped[0].source, Source::Shadow { cut: None, .. }));
         assert!(quads(&[shadow(anyrender::BoxShadowKind::Inset, 10.0)]).is_none());
+    }
+
+    #[test]
+    fn a_solid_rounded_rect_becomes_a_sharp_shadow_quad() {
+        let t = Affine::translate((10.0, 20.0)) * Affine::scale(0.5);
+        let mut round = fill(Rect::ZERO, t);
+        if let RenderCommand::Fill(f) = &mut round {
+            f.shape = RoundedRect::new(0.0, 0.0, 200.0, 100.0, 14.0).to_path(0.1);
+        }
+        let list = quads(&[round.clone()]).expect("quads");
+        assert_eq!(list.len(), 1);
+        match &list[0].source {
+            Source::Shadow { shadow, radius, sigma, cut: None } => {
+                assert_eq!(*shadow, Rect::new(10.0, 20.0, 110.0, 70.0));
+                assert!((radius - 7.0).abs() < 1e-3 && *sigma == 0.0, "{radius} {sigma}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(list[0].rect, Rect::new(10.0, 20.0, 110.0, 70.0));
+        if let RenderCommand::Fill(f) = &mut round {
+            f.shape = RoundedRect::new(0.0, 0.0, 200.0, 100.0, (14.0, 0.0, 14.0, 0.0)).to_path(0.1);
+        }
+        assert!(quads(&[round]).is_none());
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn quads_take_rectangles_and_refuse_the_rest() {
     assert_eq!(list[0].rect, Rect::new(10.3, 12.7, 50.6, 40.2));
     assert_eq!(list[1].rect, Rect::new(60.25, 20.5, 92.25, 52.5));
     let mut round = Recording::new();
-    round.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &RoundedRect::new(0.0, 0.0, 10.0, 10.0, 3.0), AntiAliasing::Enabled);
+    round.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &RoundedRect::new(0.0, 0.0, 10.0, 10.0, (3.0, 0.0, 3.0, 0.0)), AntiAliasing::Enabled);
     assert!(quads(&round.commands).is_none());
     let mut turned = Recording::new();
     turned.fill(Fill::NonZero, Affine::rotate(0.3), Color::WHITE, None, &Rect::new(0.0, 0.0, 10.0, 10.0), AntiAliasing::Enabled);
@@ -261,6 +261,10 @@ fn a_wide_backdrop_matches_the_gaussian() {
 /// Draws one `Source::Shadow` quad of `shadow` (radius 0, standard deviation `sigma`, cut out by `cut`) in opaque
 /// black over the whole of a 64 x 48 transparent target and reads the target back.
 fn shadow_px(shadow: Rect, sigma: f32, cut: Option<(Rect, f32)>) -> Option<Vec<u8>> {
+    shadow_px_round(shadow, 0.0, sigma, cut)
+}
+
+fn shadow_px_round(shadow: Rect, radius: f32, sigma: f32, cut: Option<(Rect, f32)>) -> Option<Vec<u8>> {
     use anyrender_vello_gpu::quads::{Quad, Source};
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::default() },
@@ -273,7 +277,7 @@ fn shadow_px(shadow: Rect, sigma: f32, cut: Option<(Rect, f32)>) -> Option<Vec<u
     let (w, h) = (64u32, 48u32);
     let target = BufferRenderer::new(BufferRendererConfig { width: w, height: h, usage: wgpu::TextureUsages::RENDER_ATTACHMENT }, handle.clone(), 0);
     let list = vec![Quad {
-        source: Source::Shadow { shadow, radius: 0.0, sigma, cut },
+        source: Source::Shadow { shadow, radius, sigma, cut },
         nearest: false,
         rect: Rect::new(0.0, 0.0, w as f64, h as f64),
         uv: Affine::IDENTITY,
@@ -331,4 +335,28 @@ fn a_cut_shadow_leaves_its_box_alone() {
     assert_eq!(a(32, 24), 0);
     assert_eq!(a(21, 17), 0);
     assert!(a(18, 24) > 100, "{}", a(18, 24));
+}
+
+#[test]
+fn a_sharp_shadow_quad_covers_its_rounded_box() {
+    let (b, r) = (Rect::new(16.0, 12.0, 48.0, 36.0), 8.0);
+    let Some(px) = shadow_px_round(b, r as f32, 0.0, None) else {
+        eprintln!("Skipping GPU shadow test: no adapter/device available");
+        return;
+    };
+    let inside = |x: f64, y: f64| {
+        let (cx, cy) = (x.clamp(b.x0 + r, b.x1 - r), y.clamp(b.y0 + r, b.y1 - r));
+        b.contains(kurbo::Point::new(x, y)) && (x - cx).hypot(y - cy) <= r
+    };
+    let mut worst = 0.0f64;
+    for y in 0..48u32 {
+        for x in 0..64u32 {
+            let n = 16;
+            let hits = (0..n * n).filter(|k| inside(x as f64 + ((k % n) as f64 + 0.5) / n as f64, y as f64 + ((k / n) as f64 + 0.5) / n as f64)).count();
+            let want = hits as f64 / (n * n) as f64;
+            let got = px[((y * 64 + x) * 4 + 3) as usize] as f64 / 255.0;
+            worst = worst.max((want - got).abs());
+        }
+    }
+    assert!(worst < 0.08, "coverage differs by {worst}");
 }
