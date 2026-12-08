@@ -95,7 +95,7 @@ pub fn baked(url: &Url, size: (f64, f64)) -> Option<Baked> {
 /// each frame it gets as the latest and calls `wake`; with nothing in sight it checks again every 16 ms, and after a
 /// failed request it waits 250 ms. Must be given the Tokio runtime `handle` to run requests on.
 pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn() + Send + Sync>, handle: tokio::runtime::Handle) -> Live {
-    let live = Live { stop: Arc::new(AtomicBool::new(false)), paused: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect };
+    let live = Live { stop: Arc::new(AtomicBool::new(false)), paused: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect, scrolls: None };
     let (stop, slot) = (live.stop.clone(), live.frame.clone());
     std::thread::spawn(move || {
         let _guard = handle.enter();

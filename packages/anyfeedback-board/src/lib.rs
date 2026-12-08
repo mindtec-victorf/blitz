@@ -552,6 +552,18 @@ pub struct Live {
     paused: Arc<AtomicBool>,
     frame: Arc<Mutex<Option<Arc<Frame>>>>,
     rect: Rect,
+    scrolls: Option<std::sync::mpsc::Sender<((f64, f64), f64, f64)>>,
+}
+
+impl Live {
+    /// Hands a wheel turn of (`dx`, `dy`) CSS px at the point `at` of the page (CSS px from its top-left corner) to the
+    /// thread playing the screen, which applies it with [`scroll_at`] before its next recording and records one at once.
+    /// A screen played by Chrome ([`chrome::spawn_live`]) does not scroll, and a stopped one ignores it.
+    pub fn scroll(&self, at: (f64, f64), dx: f64, dy: f64) {
+        if let Some(tx) = &self.scrolls {
+            let _ = tx.send((at, dx, dy));
+        }
+    }
 }
 
 /// The part of a page shown in box `rect` (board units, its size the page's size in CSS px) that a `w` x `h` view sees
@@ -580,6 +592,18 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
     scene
 }
 
+/// Scrolls `doc` as a wheel turned at the viewport point `at` (CSS px) does in a browser: by `dx`, `dy` CSS px (positive
+/// to the right and down) on the element under `at`, passing what it cannot take to its nearest ancestor that can still
+/// scroll that way and finally to the page itself, each clamped to its scroll range; with no element under `at` the page
+/// itself scrolls. The layout must be resolved before.
+pub fn scroll_at(doc: &mut HtmlDocument, at: (f64, f64), dx: f64, dy: f64) {
+    let d = doc.as_mut();
+    match d.hit(at.0 as f32, at.1 as f32) {
+        Some(hit) => d.scroll_node_by(hit.node_id, -dx, -dy),
+        None => d.scroll_viewport_by(-dx, -dy),
+    }
+}
+
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
 /// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`, and a second thread that rasterizes what the
 /// first records, so one frame is rasterized while the next is resolved and recorded. Until stopped, while
@@ -595,7 +619,9 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
 /// sheet is rasterized on its own, as above, against the same sheet of the previous recording when the number of sheets
 /// and the sheet's part of the piece ([`sheet_area`], the whole piece for sheet 0) are unchanged: sheet 0 opaque, the
 /// others transparent over their part only. Each new frame ([`Frame`]) is stored as the latest and `wake` is called.
-/// While no part is in sight the first thread only waits.
+/// While no part is in sight the first thread only waits. A wheel turn handed over with [`Live::scroll`] ends the wait
+/// at once: the first thread applies it, and every other turn that arrived meanwhile, with [`scroll_at`] (after
+/// resolving the layout) and records the next frame without waiting.
 pub fn spawn_live(
     url: Url,
     rect: Rect,
@@ -604,7 +630,8 @@ pub fn spawn_live(
     handle: tokio::runtime::Handle,
 ) -> Live {
     let size = (rect.width(), rect.height());
-    let live = Live { stop: Arc::new(AtomicBool::new(false)), paused: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect };
+    let (scrolls, wheel) = std::sync::mpsc::channel::<((f64, f64), f64, f64)>();
+    let live = Live { stop: Arc::new(AtomicBool::new(false)), paused: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect, scrolls: Some(scrolls) };
     let (stop, paused, slot) = (live.stop.clone(), live.paused.clone(), live.frame.clone());
     let (tx, rx) = std::sync::mpsc::sync_channel::<(Scene, f64, (u32, u32, u32, u32), Rect)>(1);
     std::thread::spawn(move || {
@@ -679,6 +706,13 @@ pub fn spawn_live(
                 clock += began - tick;
             }
             tick = began;
+            let turns: Vec<_> = wheel.try_iter().collect();
+            if !turns.is_empty() {
+                doc.as_mut().resolve(clock.as_secs_f64());
+                for (at, dx, dy) in turns {
+                    scroll_at(&mut doc, at, dx, dy);
+                }
+            }
             if let Some((scale, piece)) = sight {
                 let (x, y, pw, ph) = piece;
                 let share = pw as f64 * ph as f64 * (cam.0 / scale).powi(2) / (w * h).max(1.0);
@@ -690,7 +724,10 @@ pub fn spawn_live(
                     break;
                 }
             }
-            std::thread::sleep(every.saturating_sub(began.elapsed()));
+            if let Ok((at, dx, dy)) = wheel.recv_timeout(every.saturating_sub(began.elapsed())) {
+                doc.as_mut().resolve(clock.as_secs_f64());
+                scroll_at(&mut doc, at, dx, dy);
+            }
         }
     });
     live
@@ -1155,6 +1192,7 @@ fn spawn_bakers(
 pub struct Engine {
     urls: Vec<Url>,
     live: HashMap<usize, Live>,
+    scrolled: HashSet<usize>,
     rects: Vec<Rect>,
     screens: Vec<Option<Baked>>,
     loaded: usize,
@@ -1216,6 +1254,7 @@ impl Engine {
         Self {
             urls: urls.to_vec(),
             live: HashMap::new(),
+            scrolled: HashSet::new(),
             stale: rects.iter().flat_map(|&r| tiles_of(r)).collect(),
             screens: rects.iter().map(|_| None).collect(),
             rects,
@@ -1343,32 +1382,30 @@ impl Engine {
         }
     }
 
-    /// Chooses which of the screens `shown` play their animations at camera `cam` in a `view_w` x `view_h` view: those
-    /// marked `animated` whose page is at its current size, at zoom `LIVE_ZOOM` or above, the `LIVE_MAX` nearest the
-    /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, pauses the playing screens no longer
+    /// Chooses which of the screens `shown` play at camera `cam` in a `view_w` x `view_h` view: among those whose page is
+    /// at its current size, the ones scrolled with [`Engine::scroll`] and, at zoom `LIVE_ZOOM` or above, those marked
+    /// `animated`; the scrolled ones first, then the nearest the view's centre, `LIVE_MAX` at most. A screen stopped here
+    /// is no longer scrolled. Starts [`spawn_live`] for a chosen screen not yet playing, pauses the playing screens no longer
     /// chosen and resumes those chosen again, stops the screens whose box changed and, while more than `LIVE_KEEP`
     /// remain, the paused ones farthest from the view's centre, and returns the latest [`Frame`] of each remaining screen
     /// that has one.
     fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Frame>> {
         let (zoom, px, py) = cam;
         let (cx, cy) = (px + view_w / zoom / 2.0, py + view_h / zoom / 2.0);
-        let mut chosen: Vec<usize> = if zoom < LIVE_ZOOM {
-            Vec::new()
-        } else {
-            shown
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    let size = (self.rects[k].width(), self.rects[k].height());
-                    self.screens[k].as_ref().is_some_and(|s| s.animated && s.size == size)
-                })
-                .collect()
-        };
+        let mut chosen: Vec<usize> = shown
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let size = (self.rects[k].width(), self.rects[k].height());
+                self.screens[k].as_ref().is_some_and(|s| s.size == size && (self.scrolled.contains(&k) || (s.animated && zoom >= LIVE_ZOOM)))
+            })
+            .collect();
         let far = |k: &usize| {
             let c = self.rects[*k].center();
             (c.x - cx).powi(2) + (c.y - cy).powi(2)
         };
-        chosen.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        let scrolled = &self.scrolled;
+        chosen.sort_by(|a, b| scrolled.contains(b).cmp(&scrolled.contains(a)).then(far(a).total_cmp(&far(b))));
         chosen.truncate(LIVE_MAX);
         self.live.retain(|k, live| live.rect == self.rects[*k]);
         for (k, live) in &self.live {
@@ -1382,18 +1419,42 @@ impl Engine {
             }
         }
         for &k in &chosen {
-            if !self.live.contains_key(&k)
-                && let Some(url) = self.urls.get(k)
-            {
-                let play = if chrome::renderer() == chrome::Renderer::Chrome { chrome::spawn_live } else { spawn_live };
-                let live = play(url.clone(), self.rects[k], self.view.clone(), self.wake.clone(), self.handle.clone());
-                self.live.insert(k, live);
-            }
+            self.start_live(k);
         }
+        let live = &self.live;
+        self.scrolled.retain(|k| live.contains_key(k));
         self.live
             .iter()
             .filter_map(|(&k, live)| live.frame.lock().unwrap().clone().map(|f| (k, f)))
             .collect()
+    }
+
+    /// Starts playing screen `k` ([`spawn_live`], or [`chrome::spawn_live`] while Chrome draws the pages) unless it is
+    /// playing already.
+    fn start_live(&mut self, k: usize) {
+        if !self.live.contains_key(&k)
+            && let Some(url) = self.urls.get(k)
+        {
+            let play = if chrome::renderer() == chrome::Renderer::Chrome { chrome::spawn_live } else { spawn_live };
+            let live = play(url.clone(), self.rects[k], self.view.clone(), self.wake.clone(), self.handle.clone());
+            self.live.insert(k, live);
+        }
+    }
+
+    /// Scrolls screen `k` as a wheel turned at the point `at` of its page (CSS px from its top-left corner) does, by
+    /// `dx`, `dy` CSS px ([`scroll_at`]): marks it scrolled, so [`Engine::play`] keeps it playing, starts playing it when
+    /// it is not, resumes it and hands it the turn ([`Live::scroll`]). Does nothing for a screen that has not come in or
+    /// whose page is not at its box's size.
+    pub fn scroll(&mut self, k: usize, at: (f64, f64), dx: f64, dy: f64) {
+        let size = self.rects.get(k).map(|r| (r.width(), r.height()));
+        if !self.screens.get(k).and_then(Option::as_ref).is_some_and(|s| Some(s.size) == size) {
+            return;
+        }
+        self.scrolled.insert(k);
+        self.start_live(k);
+        let live = &self.live[&k];
+        live.paused.store(false, Ordering::Relaxed);
+        live.scroll(at, dx, dy);
     }
 
     /// Draws one frame of the board into `painter` for camera `cam` (`(zoom, pan_x, pan_y)`, the board point at the
@@ -2166,6 +2227,78 @@ mod tests {
         let path = std::env::temp_dir().join(format!("anyfeedback-board-{name}-{}.html", std::process::id()));
         std::fs::write(&path, html).unwrap();
         Url::from_file_path(path).unwrap()
+    }
+
+    #[test]
+    fn a_wheel_scrolls_the_box_under_it_then_the_page() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handle = runtime.handle().clone();
+        let tall = page("tall", "<body style='margin:0'><div id=box style='height:100px;overflow:auto'><div style='height:300px'></div></div><div style='height:900px'></div></body>");
+        let size = (200.0, 400.0);
+        let (inner, page_y, end) = std::thread::spawn(move || {
+            let _g = handle.enter();
+            let mut doc = load(&tall, size);
+            let inner = |doc: &HtmlDocument| {
+                let d = doc.as_ref();
+                d.get_element_by_id("box").map(|id| d.get_node(id).unwrap().scroll_offset().y).unwrap()
+            };
+            scroll_at(&mut doc, (10.0, 50.0), 0.0, 150.0);
+            let first = inner(&doc);
+            scroll_at(&mut doc, (10.0, 300.0), 0.0, 250.0);
+            let page_y = doc.as_ref().viewport_scroll().y;
+            scroll_at(&mut doc, (10.0, 300.0), 0.0, 5000.0);
+            (first, page_y, doc.as_ref().viewport_scroll().y)
+        })
+        .join()
+        .unwrap();
+        assert_eq!((inner, page_y, end), (150.0, 250.0, 600.0));
+    }
+
+    #[test]
+    fn a_scrolled_live_screen_shows_the_part_scrolled_to() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let tall = page("scrolled", "<body style='margin:0'><div style='height:100px;background:#f00'></div><div style='height:400px;background:#00f'></div></body>");
+        let view = Arc::new(Mutex::new(View { cam: (1.0, 0.0, 0.0), w: 200.0, h: 100.0, go: true, stop: false }));
+        let live = spawn_live(tall, Rect::new(0.0, 0.0, 200.0, 100.0), view, Arc::new(|| {}), runtime.handle().clone());
+        let top = |live: &Live| {
+            live.frame.lock().unwrap().clone().and_then(|f| f.sheets[0].as_ref().map(|(image, _)| image.data.data()[..4].to_vec()))
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while top(&live).is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(top(&live), Some(vec![255, 0, 0, 255]));
+        live.scroll((10.0, 10.0), 0.0, 150.0);
+        let until = Instant::now() + Duration::from_secs(10);
+        while top(&live) != Some(vec![0, 0, 255, 255]) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(top(&live), Some(vec![0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn a_screen_scrolled_on_the_board_plays_scrolled_even_without_animations() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let tall = page("board-scroll", "<body style='margin:0'><div style='height:100px;background:#f00'></div><div style='height:400px;background:#00f'></div></body>");
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut engine = Engine::new(&[tall], vec![rect], (0.3, 0.0, 0.0), 200.0, 100.0, Arc::new(|| {}), runtime.handle().clone());
+        let until = Instant::now() + Duration::from_secs(10);
+        while engine.loaded() == 0 && Instant::now() < until {
+            engine.paint(&mut Scene::new(), (0.3, 0.0, 0.0), 200.0, 100.0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.paint(&mut Scene::new(), (0.3, 0.0, 0.0), 200.0, 100.0);
+        assert!(engine.live.is_empty());
+        engine.scroll(0, (10.0, 10.0), 0.0, 150.0);
+        let top = |engine: &Engine| {
+            engine.live.get(&0).and_then(|l| l.frame.lock().unwrap().clone()).and_then(|f| f.sheets[0].as_ref().map(|(image, _)| image.data.data()[..4].to_vec()))
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while top(&engine) != Some(vec![0, 0, 255, 255]) && Instant::now() < until {
+            engine.paint(&mut Scene::new(), (0.3, 0.0, 0.0), 200.0, 100.0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(top(&engine), Some(vec![0, 0, 255, 255]));
     }
 
     #[test]
