@@ -403,6 +403,8 @@ fn solid_color(strips: &[Option<Color>], area: Rect) -> Option<Color> {
 
 pub struct Baked {
     pub scene: Arc<Scene>,
+    pub glass: Option<Arc<glass::Split>>,
+    pub quarter_up: Vec<Uppers>,
     pub size: (f64, f64),
     pub tiny: ImageData,
     pub bands: Vec<ImageData>,
@@ -411,19 +413,72 @@ pub struct Baked {
     pub animated: bool,
 }
 
+/// The upper sheets of one piece of a page with glass: for each glass `i`, the image of sheet `i + 1` cut to its
+/// [`sheet_area`] and the texture pixel of its top-left corner, or none when the sheet paints nothing in the piece.
+pub type Uppers = Vec<Option<(ImageData, (u32, u32))>>;
+
+/// The piece `piece` of the page whose display list is `scene` rasterized at `scale` with [`bake_piece`], with no upper
+/// sheets when `glass` is none; with `glass`, its sheet 0 rasterized the same way and its upper sheets as [`Uppers`].
+pub fn bake_plate(
+    scene: &Scene,
+    glass: Option<&glass::Split>,
+    scale: f64,
+    piece: (u32, u32, u32, u32),
+) -> (ImageData, Uppers) {
+    let Some(split) = glass else {
+        return (bake_piece(scene, scale, piece), Vec::new());
+    };
+    let uppers = split.sheets[1..]
+        .iter()
+        .map(|sheet| {
+            sheet_area(sheet, scale, piece).map(|a| (bake_piece(sheet, scale, a), (a.0, a.1)))
+        })
+        .collect();
+    (bake_piece(&split.sheets[0], scale, piece), uppers)
+}
+
+/// The pieces to draw for one screen, in order: `bases`, then, when `glass` gives the glasses of its page and the
+/// page's (width, height) in CSS px and some piece has upper sheets, for each glass `i` that glass over the whole page
+/// at scale 1.0 followed by sheet `i + 1` of every `uppers` entry, drawn at that entry's scale; with no glass, the
+/// upper sheets follow `bases` in the same order.
+pub fn with_glass<'a>(
+    bases: Vec<Piece<'a>>,
+    glass: Option<(&'a [anyrender_vello_gpu::quads::Cut], (u32, u32))>,
+    uppers: Vec<(&'a Uppers, f64)>,
+) -> Vec<Piece<'a>> {
+    let glass = glass.filter(|_| !uppers.is_empty());
+    let n = uppers.iter().map(|(u, _)| u.len()).max().unwrap_or(0);
+    let mut out = bases;
+    for i in 0..n {
+        if let Some((cuts, size)) = glass {
+            if let Some(cut) = cuts.get(i) {
+                out.push((Tex::Glass(cut, size), 1.0, (0, 0)));
+            }
+        }
+        for &(u, scale) in &uppers {
+            if let Some(Some((image, at))) = u.get(i) {
+                out.push((Tex::Image(image), scale, *at));
+            }
+        }
+    }
+    out
+}
+
 /// The [`pieces_at`] `QUARTER` scale of a page of `size` CSS px whose display list is `scene` and whose
-/// [`blank_strips`] are `blank`, each rasterized with [`bake_piece`], or none for a piece whose area is blank.
+/// [`blank_strips`] are `blank`, each rasterized with [`bake_plate`] for `glass`, or none for a piece whose area is
+/// blank.
 pub fn quarter_pieces(
     scene: &Scene,
     size: (f64, f64),
     blank: &[Option<Color>],
-) -> Vec<Option<ImageData>> {
+    glass: Option<&glass::Split>,
+) -> Vec<Option<(ImageData, Uppers)>> {
     pieces_at(size, QUARTER)
         .into_iter()
         .map(|(piece, area)| {
             solid_color(blank, area)
                 .is_none()
-                .then(|| bake_piece(scene, QUARTER, piece))
+                .then(|| bake_plate(scene, glass, QUARTER, piece))
         })
         .collect()
 }
@@ -437,17 +492,28 @@ pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
 }
 
 /// The page of `size` (width, height) CSS px whose display list is `scene`, with its `TINY` texture and its `QUARTER`
-/// pieces rasterized: the display list as `scene`, the `TINY` texture as `tiny`, its [`pieces`] as `bands`, the
-/// [`quarter_pieces`] as `quarter`, the page's [`blank_strips`] as `blank` and `animated` as given.
+/// pieces rasterized: the display list as `scene`, its [`glass::split`] as `glass` when it has a glass, the `TINY`
+/// texture of the whole scene as `tiny`, its [`pieces`] as `bands`, the [`quarter_pieces`] as `quarter` and their upper
+/// sheets as `quarter_up`, the page's [`blank_strips`] as `blank` and `animated` as given.
 pub fn baked_scene(scene: Scene, size: (f64, f64), animated: bool) -> Baked {
     let tiny = bake_one(&scene, size, TINY);
     let blank = blank_strips(&scene, size);
+    let glass = Some(glass::split(&scene)).filter(|s| !s.glasses.is_empty()).map(Arc::new);
+    let (quarter, quarter_up) = quarter_pieces(&scene, size, &blank, glass.as_deref())
+        .into_iter()
+        .map(|q| match q {
+            Some((image, up)) => (Some(image), up),
+            None => (None, Vec::new()),
+        })
+        .unzip();
     Baked {
         bands: pieces(tiny.width, tiny.height)
             .into_iter()
             .map(|p| cut(&tiny, p))
             .collect(),
-        quarter: quarter_pieces(&scene, size, &blank),
+        quarter,
+        quarter_up,
+        glass,
         tiny,
         blank,
         scene: Arc::new(scene),
@@ -1039,6 +1105,7 @@ type Key = (usize, usize, usize);
 struct Job {
     key: Key,
     scene: Arc<Scene>,
+    glass: Option<Arc<glass::Split>>,
     scale: f64,
     piece: (u32, u32, u32, u32),
 }
@@ -1056,7 +1123,7 @@ struct Jobs {
 /// stop once `stop` is set or `out` is closed.
 fn spawn_bakers(
     jobs: Arc<(Mutex<Jobs>, Condvar)>,
-    out: Sender<(Key, Arc<Scene>, ImageData)>,
+    out: Sender<(Key, Arc<Scene>, ImageData, Uppers)>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     for _ in 0..BAKERS {
@@ -1076,8 +1143,8 @@ fn spawn_bakers(
                         state = jobs.1.wait(state).unwrap();
                     }
                 };
-                let image = bake_piece(&job.scene, job.scale, job.piece);
-                if out.send((job.key, job.scene, image)).is_err() {
+                let (image, up) = bake_plate(&job.scene, job.glass.as_deref(), job.scale, job.piece);
+                if out.send((job.key, job.scene, image, up)).is_err() {
                     return;
                 }
                 wake();
@@ -1098,11 +1165,11 @@ pub struct Engine {
     stale: HashSet<(i64, i64)>,
     mosaic_at: Instant,
     mosaic_wake: bool,
-    bands: HashMap<Key, (ImageData, u64)>,
+    bands: HashMap<Key, (ImageData, u64, Uppers)>,
     band_bytes: usize,
     frame: u64,
     jobs: Arc<(Mutex<Jobs>, Condvar)>,
-    from_baker: Receiver<(Key, Arc<Scene>, ImageData)>,
+    from_baker: Receiver<(Key, Arc<Scene>, ImageData, Uppers)>,
     to_screens: Sender<(usize, Baked)>,
     cam: (f64, f64, f64),
     moved_at: Instant,
@@ -1235,7 +1302,7 @@ impl Engine {
 
     /// Drops the piece `key` from the cache, if there, forgetting that its image is on the GPU.
     fn drop_band(&mut self, key: Key) {
-        if let Some((image, _)) = self.bands.remove(&key) {
+        if let Some((image, _, _)) = self.bands.remove(&key) {
             self.band_bytes -= image.data.len();
             self.resident.remove(&image.data.id());
         }
@@ -1243,7 +1310,7 @@ impl Engine {
 
     /// Stores the pieces the bakers have finished for the current version of their screen, marking them used in `frame`.
     fn receive_bands(&mut self) {
-        while let Ok((key, scene, image)) = self.from_baker.try_recv() {
+        while let Ok((key, scene, image, up)) = self.from_baker.try_recv() {
             self.jobs.0.lock().unwrap().busy.remove(&key);
             if self.screens[key.0]
                 .as_ref()
@@ -1251,7 +1318,7 @@ impl Engine {
             {
                 self.drop_band(key);
                 self.band_bytes += image.data.len();
-                self.bands.insert(key, (image, self.frame));
+                self.bands.insert(key, (image, self.frame, up));
             }
         }
     }
@@ -1265,8 +1332,8 @@ impl Engine {
         let mut old: Vec<_> = self
             .bands
             .iter()
-            .filter(|(_, (_, used))| *used != self.frame)
-            .map(|(&key, &(_, used))| (used, key))
+            .filter(|(_, (_, used, _))| *used != self.frame)
+            .map(|(&key, &(_, used, _))| (used, key))
             .collect();
         old.sort_unstable();
         for (_, key) in old {
@@ -1472,7 +1539,7 @@ impl Engine {
                 }
                 let hit = match t {
                     1 => screen.quarter[p].as_ref(),
-                    _ => self.bands.get_mut(&key).map(|(image, used)| {
+                    _ => self.bands.get_mut(&key).map(|(image, used, _)| {
                         *used = self.frame;
                         &*image
                     }),
@@ -1491,6 +1558,7 @@ impl Engine {
                         let job = Job {
                             key,
                             scene: screen.scene.clone(),
+                            glass: screen.glass.clone(),
                             scale: SCALES[t],
                             piece,
                         };
@@ -1517,7 +1585,7 @@ impl Engine {
                         .all(|&(u, q, _, _)| {
                             match u {
                                 1 => screen.quarter[q].as_ref(),
-                                _ => bands.get(&(k, u, q)).map(|(i, _)| i),
+                                _ => bands.get(&(k, u, q)).map(|(i, _, _)| i),
                             }
                             .is_some_and(|i| resident.contains(&i.data.id()))
                         })
@@ -1544,7 +1612,7 @@ impl Engine {
                     fits
                 }
                 _ => {
-                    if let Some((_, used)) = self.bands.get_mut(&(k, u, q)) {
+                    if let Some((_, used, _)) = self.bands.get_mut(&(k, u, q)) {
                         *used = self.frame;
                     }
                     true
@@ -1565,20 +1633,35 @@ impl Engine {
         }
         let (screens, bands) = (&self.screens, &self.bands);
         let texture = |k: usize| {
-            plan.get(&k)
+            let mut uppers = Vec::new();
+            let bases = plan
+                .get(&k)
                 .into_iter()
                 .flatten()
-                .map(move |&(t, p, at, solid)| {
+                .map(|&(t, p, at, solid)| {
+                    let screen = screens[k].as_ref().unwrap();
                     let tex = match (t, solid) {
                         (_, Some((color, size))) => Tex::Solid(color, size),
-                        (0, None) => Tex::Image(&screens[k].as_ref().unwrap().bands[p]),
+                        (0, None) => Tex::Image(&screen.bands[p]),
                         (1, None) => {
-                            Tex::Image(screens[k].as_ref().unwrap().quarter[p].as_ref().unwrap())
+                            uppers.push((&screen.quarter_up[p], SCALES[t]));
+                            Tex::Image(screen.quarter[p].as_ref().unwrap())
                         }
-                        _ => Tex::Image(&bands[&(k, t, p)].0),
+                        _ => {
+                            let (image, _, up) = &bands[&(k, t, p)];
+                            uppers.push((up, SCALES[t]));
+                            Tex::Image(image)
+                        }
                     };
                     (tex, SCALES[t], at)
                 })
+                .collect();
+            let glass = screens[k].as_ref().and_then(|s| s.glass.as_ref()).map(|g| {
+                let r = self.rects[k];
+                (&g.glasses[..], (r.width().ceil() as u32, r.height().ceil() as u32))
+            });
+            with_glass(bases, glass, uppers)
+                .into_iter()
                 .chain(playing.get(&k).into_iter().flat_map(|f| f.pieces()))
         };
         let replay = tier(pick).is_none();
@@ -1652,6 +1735,29 @@ mod tests {
         assert_eq!(kinds, ["fill", "clip", "glass", "pop", "pop", "fill"]);
         let C::PushLayer(l) = &rec.commands[2] else { unreachable!() };
         assert_eq!(l.transform, Affine::scale(2.0));
+    }
+
+    #[test]
+    fn static_sheets_draw_by_index_across_bands() {
+        let img = |n: u8| rgba(vec![n; 4 * 4 * 4], 4, 4);
+        let (a0, b0, a1, b1) = (img(1), img(2), img(3), img(4));
+        let glass = anyrender_vello_gpu::quads::Cut { layer: glass_cmd(Rect::new(0.0, 0.0, 100.0, 300.0)), within: None };
+        let glasses = [glass];
+        let ua: Uppers = vec![Some((a1.clone(), (0, 0)))];
+        let ub: Uppers = vec![Some((b1.clone(), (0, 100)))];
+        let bases = vec![(Tex::Image(&a0), 1.0, (0, 0)), (Tex::Image(&b0), 1.0, (0, 100))];
+        let out = with_glass(bases, Some((&glasses[..], (100, 300))), vec![(&ua, 1.0), (&ub, 1.0)]);
+        let tags: Vec<String> = out
+            .iter()
+            .map(|(t, _, at)| match t {
+                Tex::Image(i) => format!("img{}@{}", i.data.data()[0], at.1),
+                Tex::Glass(..) => "glass".into(),
+                Tex::Solid(..) => "solid".into(),
+            })
+            .collect();
+        assert_eq!(tags, ["img1@0", "img2@100", "glass", "img3@0", "img4@100"]);
+        let no_blur = with_glass(vec![(Tex::Image(&a0), 1.0, (0, 0))], None, vec![(&ua, 1.0)]);
+        assert_eq!(no_blur.len(), 2);
     }
 
     #[test]
@@ -1979,7 +2085,13 @@ mod tests {
             aa,
         );
         let blank = blank_strips(&scene, size);
-        let quarter = quarter_pieces(&scene, size, &blank);
+        let quarter: Vec<_> = quarter_pieces(&scene, size, &blank, None)
+            .into_iter()
+            .map(|q| q.map(|(image, up)| {
+                assert!(up.is_empty());
+                image
+            }))
+            .collect();
         let layout = pieces_at(size, QUARTER);
         assert_eq!(quarter.len(), 3);
         assert!(quarter[0].is_some() && quarter[2].is_none());
@@ -2009,7 +2121,9 @@ mod tests {
                 .map(|p| cut(&tiny, p))
                 .collect(),
             tiny,
+            quarter_up: vec![Vec::new(); quarter.len()],
             quarter,
+            glass: None,
             blank,
             scene: Arc::new(scene),
             size,
