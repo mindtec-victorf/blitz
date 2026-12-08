@@ -154,8 +154,10 @@ pub struct View<Rend: WindowRenderer> {
 pub trait RetainedRender {
     /// Draws a frame from the recorded scenes `statics[0]`, `pieces[0]`, `statics[1]`, `pieces[1]`, ... in that order,
     /// keeping the rasterized static scenes between frames and rasterizing them again only when `statics_changed` is
-    /// true (or the window size or the number of static scenes changed).
-    fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[anyrender::Scene]);
+    /// true (or the window size or the number of static scenes changed). Each piece is `(scene, open, stamp)`: `scene`
+    /// starts with `open` layer pushes and ends with as many pops, and `stamp` says whether the renderer may keep the
+    /// drawing between them as an image and only move it.
+    fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[(&anyrender::Scene, usize, bool)]);
 }
 
 #[derive(Default)]
@@ -617,6 +619,8 @@ impl<Rend: WindowRenderer> View<Rend> {
                         insets.top,
                     );
                     let statics: Vec<&anyrender::Scene> = layers.statics.iter().collect();
+                    let pieces: Vec<(&anyrender::Scene, usize, bool)> =
+                        pieces.iter().map(|p| (&p.scene, p.open, p.stamp)).collect();
                     let painted = Instant::now();
                     retained(&mut self.renderer).render_retained(&statics, ui_changed, &pieces);
                     if let Some(t) = &mut self.trace {

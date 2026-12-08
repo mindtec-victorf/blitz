@@ -193,7 +193,7 @@ impl WindowRenderer for DioxusNativeWindowRenderer {
 ))]
 impl blitz_shell::RetainedRender for DioxusNativeWindowRenderer {
     /// Forwards to [`InnerRenderer::render_retained`].
-    fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[anyrender::Scene]) {
+    fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[(&anyrender::Scene, usize, bool)]) {
         self.inner.borrow_mut().render_retained(statics, statics_changed, pieces)
     }
 }

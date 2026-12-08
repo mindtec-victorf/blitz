@@ -18,6 +18,15 @@ pub struct UiLayers {
     pieces: Vec<(Piece, Vec<RenderCommand>)>,
 }
 
+/// A piece painted again for the current frame: `scene` starts with `open` layer pushes (the layers open around the
+/// piece) and ends with as many layer pops; `stamp` is true for a live node (whose drawing may be kept as an image and
+/// moved) and false for a custom widget.
+pub struct PaintedPiece {
+    pub scene: Scene,
+    pub open: usize,
+    pub stamp: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Piece {
     Widget(NodeId, Affine),
@@ -281,7 +290,7 @@ pub fn record_layers(
 /// Paints every piece of `layers` again for the current state of `doc` (with `render_ctx` for the resources custom
 /// widgets register), each into its own scene inside the layers open around it: a custom widget at the place
 /// [`record_layers`] found for it, and a live node with its descendants under the transform and clip it was reached
-/// with. A piece whose node is gone or has no size gives an empty scene.
+/// with. A piece whose node is gone or has no size gives a scene with only the open layers and their pops.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_pieces(
     doc: &mut BaseDocument,
@@ -292,7 +301,7 @@ pub fn paint_pieces(
     height: u32,
     x_offset: u32,
     y_offset: u32,
-) -> Vec<Scene> {
+) -> Vec<PaintedPiece> {
     #[allow(unused_mut)]
     let mut map: CustomWidgetSceneMap = HashMap::new();
     #[cfg(feature = "custom-widget")]
@@ -318,7 +327,7 @@ pub fn paint_pieces(
                 }
             }
             scene.commands.extend(open.iter().map(|_| RenderCommand::PopLayer));
-            scene
+            PaintedPiece { scene, open: open.len(), stamp: matches!(piece, Piece::Node(..)) }
         })
         .collect()
 }

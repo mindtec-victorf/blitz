@@ -516,7 +516,7 @@ impl VelloGpuWindowRenderer {
     /// again, and a static scene that [`simple`] accepts is encoded again every frame instead of using a texture. Each texture is drawn only over the grid cells its scene may draw on (see [`coverage`]; the whole window
     /// for the first one over an opaque base color, which then stands in for the base color fill), and a static scene that
     /// draws nothing gets no texture. Does nothing while the renderer is not active.
-    pub fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[anyrender::Scene]) {
+    pub fn render_retained(&mut self, statics: &[&anyrender::Scene], statics_changed: bool, pieces: &[(&anyrender::Scene, usize, bool)]) {
         let RenderState::Active(state) = &mut self.render_state else {
             return;
         };
@@ -620,7 +620,7 @@ impl VelloGpuWindowRenderer {
                         AntiAliasing::Enabled,
                     );
                 }
-                if let Some(piece) = pieces.get(k) {
+                if let Some((piece, _, _)) = pieces.get(k) {
                     piece.replay(painter, kurbo::Affine::IDENTITY);
                 }
             }

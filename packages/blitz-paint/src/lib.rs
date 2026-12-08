@@ -22,7 +22,7 @@ use anyrender::{PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
 use render::BlitzDomPainter;
 pub use render::PaintPart;
-pub use retained::{UiLayers, paint_pieces, record_layers};
+pub use retained::{PaintedPiece, UiLayers, paint_pieces, record_layers};
 
 const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
     feature = "font-embolden",
