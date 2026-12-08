@@ -1,46 +1,20 @@
 use anyrender::Scene;
-use anyrender::recording::{LayerCommand, RenderCommand};
+use anyrender::recording::LayerCommand;
+#[cfg(test)]
+use anyrender::recording::RenderCommand;
 
 pub struct Split {
     pub sheets: Vec<Scene>,
     pub glasses: Vec<LayerCommand>,
 }
 
-/// Cuts `scene` at every `PushLayer` whose backdrop filter [`anyrender_vello_gpu::quads::glass`] accepts: `sheets[0]`
-/// paints what comes before the first glass and `sheets[i]` the glass `i - 1` and what follows it up to the next glass,
-/// so `sheets.len() == glasses.len() + 1`. Each sheet after the first starts by opening again the layers open at its
-/// cut, then that glass's layer without its backdrop filter; each sheet before a cut ends by closing the layers open
-/// there. `glasses[i]` is the cut layer as recorded, backdrop filter included. A scene without such a layer is one sheet
-/// equal to it.
+/// Cuts `scene` at its glasses as [`anyrender_vello_gpu::quads::cut`] cuts its commands (every `PushLayer` whose
+/// backdrop filter is a blur the GPU compositor draws): `sheets[0]` paints what comes before the first glass and
+/// `sheets[i]` the glass `i - 1` and what follows it up to the next glass, each a scene with `scene`'s tolerance, and
+/// `glasses[i]` is the cut layer as recorded. A scene without a glass is one sheet equal to it.
 pub fn split(scene: &Scene) -> Split {
-    let mut sheets = vec![Vec::new()];
-    let mut glasses = Vec::new();
-    let mut open: Vec<RenderCommand> = Vec::new();
-    for command in &scene.commands {
-        match command {
-            RenderCommand::PushLayer(l) if l.backdrop_filter.as_deref().and_then(anyrender_vello_gpu::quads::glass).is_some() => {
-                let last = sheets.last_mut().unwrap();
-                last.extend(open.iter().map(|_| RenderCommand::PopLayer));
-                let mut bare = l.clone();
-                bare.backdrop_filter = None;
-                let mut next = open.clone();
-                next.push(RenderCommand::PushLayer(bare.clone()));
-                sheets.push(next);
-                open.push(RenderCommand::PushLayer(bare));
-                glasses.push(l.clone());
-            }
-            RenderCommand::PushLayer(_) | RenderCommand::PushClipLayer(_) | RenderCommand::PushMaskLayer(_) => {
-                open.push(command.clone());
-                sheets.last_mut().unwrap().push(command.clone());
-            }
-            RenderCommand::PopLayer => {
-                open.pop();
-                sheets.last_mut().unwrap().push(command.clone());
-            }
-            _ => sheets.last_mut().unwrap().push(command.clone()),
-        }
-    }
-    let sheets = sheets.into_iter().map(|commands| Scene { commands, tolerance: scene.tolerance }).collect();
+    let (parts, glasses) = anyrender_vello_gpu::quads::cut(&scene.commands);
+    let sheets = parts.into_iter().map(|commands| Scene { commands, tolerance: scene.tolerance }).collect();
     Split { sheets, glasses }
 }
 

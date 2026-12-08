@@ -44,21 +44,13 @@ pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
                 clips.push(clips.last().map_or(r, |top| top.intersect(r)));
             }
             RenderCommand::PushLayer(l) if l.backdrop_filter.is_some() => {
-                if l.alpha != 1.0 || l.blend != BlendMode::default() || l.filter.is_some() || !axis_aligned(l.transform) {
-                    return None;
-                }
-                let (sigma, matrix) = glass(l.backdrop_filter.as_deref()?)?;
-                let (clip, radius) = rounded(&l.clip)?;
-                let [a, _, _, d, _, _] = l.transform.as_coeffs();
-                let scale = (a * d).abs().sqrt();
-                let mut r = screen(l.transform, clip)?;
+                let mut q = backdrop_quad(l)?;
                 if let Some(top) = clips.last() {
-                    r = r.intersect(*top);
+                    q.rect = q.rect.intersect(*top);
                 }
-                clips.push(r);
-                if r.width() > 0.0 && r.height() > 0.0 {
-                    let source = Source::Backdrop { sigma: sigma * scale as f32, radius: (radius * scale) as f32, matrix };
-                    out.push(Quad { source, nearest: false, rect: r, uv: Affine::IDENTITY, color: [0.0; 4] });
+                clips.push(q.rect);
+                if q.rect.width() > 0.0 && q.rect.height() > 0.0 {
+                    out.push(q);
                 }
             }
             RenderCommand::PushLayer(l) => {
@@ -110,6 +102,58 @@ pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
         }
     }
     clips.is_empty().then_some(out)
+}
+
+/// The `Source::Backdrop` quad of the layer `l` over its clip on the screen, with the blur's standard deviation and the
+/// corner radius in screen pixels: when `l` has normal blending, full opacity, no filter, a backdrop filter [`glass`]
+/// accepts, a transform without rotation or skew and a clip [`rounded`] accepts; `None` otherwise.
+pub fn backdrop_quad(l: &anyrender::recording::LayerCommand) -> Option<Quad> {
+    if l.alpha != 1.0 || l.blend != BlendMode::default() || l.filter.is_some() || !axis_aligned(l.transform) {
+        return None;
+    }
+    let (sigma, matrix) = glass(l.backdrop_filter.as_deref()?)?;
+    let (clip, radius) = rounded(&l.clip)?;
+    let [a, _, _, d, _, _] = l.transform.as_coeffs();
+    let scale = (a * d).abs().sqrt();
+    let rect = screen(l.transform, clip)?;
+    let source = Source::Backdrop { sigma: sigma * scale as f32, radius: (radius * scale) as f32, matrix };
+    Some(Quad { source, nearest: false, rect, uv: Affine::IDENTITY, color: [0.0; 4] })
+}
+
+/// `commands` cut at every `PushLayer` that [`backdrop_quad`] accepts: `parts[0]` holds what comes before the first
+/// such layer and `parts[i]` the layer `i - 1` and what follows it up to the next one, so `parts.len() ==
+/// layers.len() + 1`. Each part after the first starts by opening again the layers open at its cut, then that layer
+/// without its backdrop filter; each part before a cut ends by closing the layers open there. `layers[i]` is the cut
+/// layer as recorded, backdrop filter included. Commands without such a layer are one part equal to them.
+pub fn cut(commands: &[RenderCommand]) -> (Vec<Vec<RenderCommand>>, Vec<anyrender::recording::LayerCommand>) {
+    let mut parts = vec![Vec::new()];
+    let mut layers = Vec::new();
+    let mut open: Vec<RenderCommand> = Vec::new();
+    for command in commands {
+        match command {
+            RenderCommand::PushLayer(l) if l.backdrop_filter.is_some() && backdrop_quad(l).is_some() => {
+                let last = parts.last_mut().unwrap();
+                last.extend(open.iter().map(|_| RenderCommand::PopLayer));
+                let mut bare = l.clone();
+                bare.backdrop_filter = None;
+                let mut next = open.clone();
+                next.push(RenderCommand::PushLayer(bare.clone()));
+                parts.push(next);
+                open.push(RenderCommand::PushLayer(bare));
+                layers.push(l.clone());
+            }
+            RenderCommand::PushLayer(_) | RenderCommand::PushClipLayer(_) | RenderCommand::PushMaskLayer(_) => {
+                open.push(command.clone());
+                parts.last_mut().unwrap().push(command.clone());
+            }
+            RenderCommand::PopLayer => {
+                open.pop();
+                parts.last_mut().unwrap().push(command.clone());
+            }
+            _ => parts.last_mut().unwrap().push(command.clone()),
+        }
+    }
+    (parts, layers)
 }
 
 /// The standard deviation and color matrix of `filter` when it is a Gaussian blur, optionally followed by one color

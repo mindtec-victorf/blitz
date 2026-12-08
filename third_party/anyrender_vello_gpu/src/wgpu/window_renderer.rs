@@ -643,9 +643,59 @@ impl VelloGpuWindowRenderer {
         let list = (std::env::var("BLITZ_QUADS").as_deref() != Ok("0")).then(|| super::quads::quads(&frame.commands)).flatten();
         match list {
             Some(list) => self.render_quads(&list, size),
-            None => self.render(|painter| frame.replay(painter, kurbo::Affine::IDENTITY)),
+            None => {
+                let (parts, glasses) = super::quads::cut(&frame.commands);
+                if glasses.is_empty() {
+                    self.render(|painter| frame.replay(painter, kurbo::Affine::IDENTITY));
+                } else {
+                    self.render_parts(&parts, &glasses, size);
+                }
+            }
         }
         self.config.base_color = base;
+    }
+
+    /// Draws `parts` ([`super::quads::cut`]) into the window (`size` pixels) with Vello and presents it: the first over the
+    /// base color, each next one over what is drawn, and between parts `i` and `i + 1` the blur of `glasses[i]` as the
+    /// quad renderer draws a `Source::Backdrop` quad ([`super::quads::backdrop_quad`]). Does nothing while the renderer is
+    /// not active, and skips the frame when the window has no texture to draw on.
+    fn render_parts(&mut self, parts: &[Vec<RenderCommand>], glasses: &[anyrender::recording::LayerCommand], size: (u32, u32)) {
+        let RenderState::Active(state) = &mut self.render_state else {
+            return;
+        };
+        debug_timer!(timer, feature = "log_frame_times");
+        let Ok(view) = state.render_surface.target_texture_view() else {
+            state.render_surface.clear_surface_texture();
+            return;
+        };
+        let base = self.config.base_color;
+        for (i, part) in parts.iter().enumerate() {
+            let scene = anyrender::Scene { commands: part.clone(), ..anyrender::Scene::new() };
+            let (color, init) = if i == 0 { (base, TargetInit::Clear(ClearSettings::default())) } else { (Color::TRANSPARENT, TargetInit::SrcOver) };
+            self.render_to_view(&view, color, init, |painter| scene.replay(painter, kurbo::Affine::IDENTITY));
+            let Some(quad) = glasses.get(i).and_then(super::quads::backdrop_quad) else {
+                continue;
+            };
+            let RenderState::Active(state) = &mut self.render_state else {
+                return;
+            };
+            let (device, queue) = (state.render_surface.device().clone(), state.render_surface.queue().clone());
+            let quads = state.quads.get_or_insert_with(|| super::quads::QuadRenderer::new(&device, &queue, DEFAULT_TEXTURE_FORMAT));
+            let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("Backdrop") });
+            quads.draw(&device, &queue, &mut encoder, &view, size, None, &[quad], state.texture_bindings.views());
+            queue.submit([encoder.finish()]);
+        }
+        timer.record_time("render");
+        drop(view);
+        let RenderState::Active(state) = &mut self.render_state else {
+            return;
+        };
+        if state.render_surface.maybe_blit_and_present().is_err() {
+            return;
+        }
+        timer.record_time("present");
+        let _ = state.render_surface.device().poll(wgpu::PollType::Poll);
+        timer.print_times("parts: ");
     }
 
     /// Draws `list` with the quad renderer into the window (`size` pixels), cleared first to the base color, and presents
