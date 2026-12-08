@@ -99,6 +99,7 @@ mod stale_node_mapping;
 mod style_property_invalidation;
 mod svg_attr_sizing;
 mod svg_background_size;
+mod template_style_inert;
 mod text_box_trim;
 mod text_geometry;
 mod text_offset_map;

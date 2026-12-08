@@ -1140,7 +1140,9 @@ impl<'doc> DocumentMutator<'doc> {
 
         // Add/Update inline stylesheets (<style> elements)
         for id in self.style_nodes.drain() {
-            self.doc.process_style_element(id);
+            if self.doc.get_node(id).is_some_and(|node| node.flags.is_in_document()) {
+                self.doc.process_style_element(id);
+            }
         }
 
         for id in self.form_nodes.drain() {

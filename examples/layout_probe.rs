@@ -8,7 +8,8 @@ use std::sync::Arc;
 /// Runs `layout_probe <file.html> [width] [selector]`: loads the file with a `width` x 900 viewport (default 1440),
 /// resolves style and layout at time 0 and prints one line per element matching `selector` (default `[data-m]`), in
 /// document order: `<key>=<height>` where key is the element's `data-m` value, or `<index>:<tag>@<y>` when it has
-/// none, and y and height are the unrounded client bounding rect values in CSS pixels.
+/// none, and y and height are the unrounded client bounding rect values in CSS pixels. With `PROBE_XYWH` set, every
+/// line is `<index>:<tag> <x> <y> <width> <height>` instead. An element without a box prints `<index>:? 0 0 0 0`.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = Path::new(&args[1]).canonicalize().unwrap();
@@ -44,12 +45,19 @@ fn main() {
             .flatten()
             .find(|a| &*a.name.local == "data-m")
             .map(|a| a.value.to_string());
-        let rect = doc.get_client_bounding_rect(id).unwrap();
+        let Some(rect) = doc.get_client_bounding_rect(id) else {
+            println!("{i}:? 0 0 0 0");
+            continue;
+        };
         let tag = doc
             .get_node(id)
             .unwrap()
             .element_data()
             .map_or(String::new(), |e| e.name.local.to_string());
+        if std::env::var_os("PROBE_XYWH").is_some() {
+            println!("{i}:{tag} {:.2} {:.2} {:.2} {:.2}", rect.x, rect.y, rect.width, rect.height);
+            continue;
+        }
         match key {
             Some(k) => println!("{k}={}", if std::env::var("PROBE_W").is_ok() { rect.width } else { rect.height }),
             None => println!("{i}:{tag}@{:.2}={:.2}", rect.y, rect.height),
