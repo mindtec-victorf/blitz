@@ -7,7 +7,7 @@ use blitz_dom::BaseDocument;
 use blitz_html::HtmlDocument;
 use anyfeedback_board::{View, spawn_loaders};
 use board::{
-    BOARD, Baked, Engine, FH, FW, board_size, css_path, draw_board, draw_flow, file_url, flow, grid, label, label_image, load, rects, save_local, save_png,
+    BOARD, Baked, Engine, fh, FW, board_size, css_path, draw_board, draw_flow, file_url, flow, grid, label, label_image, load, rects, save_local, save_png,
     stress_camera, sweep_camera,
 };
 use peniko::kurbo::{Affine, Circle, Rect};
@@ -120,7 +120,7 @@ fn screen_at(origins: &[(f64, f64)], cam: (f64, f64, f64), wx: f64, wy: f64) -> 
     (0..origins.len()).rev().find_map(|k| {
         let (x, y) = origins[k];
         let (lx, ly) = (bx - x, by - y);
-        (lx >= 0.0 && ly >= 0.0 && lx < FW && ly < FH).then_some((k, lx, ly))
+        (lx >= 0.0 && ly >= 0.0 && lx < FW && ly < fh()).then_some((k, lx, ly))
     })
 }
 
@@ -196,7 +196,7 @@ impl Canvas {
         self.renderer.render(|p| {
             drawn = engine.paint(p, cam, w, h);
             if let Some((dither, n)) = dither {
-                let rects: Vec<Rect> = origins.iter().map(|&(x, y)| Rect::new(x, y, x + FW, y + FH)).collect();
+                let rects: Vec<Rect> = origins.iter().map(|&(x, y)| Rect::new(x, y, x + FW, y + fh())).collect();
                 anyfeedback_board::dither::draw(p, &rects, |k| k < *n, dither, cam, w, h, secs);
             }
             draw_flow(p, origins, decisions, edges, edge_labels, labels, cam, w, h);
@@ -319,7 +319,7 @@ impl ApplicationHandler for Canvas {
                             let origin = &mut self.origins[k];
                             origin.0 += shift.0;
                             origin.1 += shift.1;
-                            self.engine.set_rect(k, Rect::from_origin_size(*origin, (FW, FH)));
+                            self.engine.set_rect(k, Rect::from_origin_size(*origin, (FW, fh())));
                             for (decision, anchor) in self.decisions.iter_mut().zip(&self.anchors) {
                                 if *anchor == Some(k) {
                                     decision.0 = decision.0 + peniko::kurbo::Vec2::new(shift.0, shift.1);
@@ -408,6 +408,7 @@ impl ApplicationHandler for Canvas {
 /// `(x, y)` of its screen, or `html` when no element is there, separated by a tab.
 /// With `CANVAS_SHOT=<file.png>` no window opens: once every screen has its resources (or has waited `LATE_WAIT`),
 /// the whole board, fitted to 1600x1000 and drawn on the CPU by replaying the screens' display lists with its arrows, is saved to that PNG file.
+/// With `CANVAS_FH=<px>` every screen is that many CSS px tall instead of 900 ([`board::fh`]).
 /// With `CANVAS_DITHER=<n>` the first n screens show the animated dither of an agent at work.
 /// With `CANVAS_ANIMATE=1` the view sweeps the board on its own, zooming in and out (with `CANVAS_ANIMATE=stress` it follows
 /// [`stress_camera`] instead, and with `CANVAS_ANIMATE=still` it keeps the camera that fits the board), redrawing as fast as the GPU allows. The fps, frame time,

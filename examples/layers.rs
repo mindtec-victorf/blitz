@@ -5,7 +5,7 @@ use anyrender::{PaintScene, Scene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_paint::{PaintPart, paint_part};
 use blitz_dom::{BaseDocument, CopyStyleGetters, NodeId};
-use board::{FH, FW, bake_one, css_path, load, paint, save_png};
+use board::{fh, FW, bake_one, css_path, load, paint, save_png};
 use peniko::kurbo::{Affine, Rect, Stroke};
 use peniko::Color;
 use std::path::Path;
@@ -213,7 +213,7 @@ fn main() {
     if let Some(folder) = args.get(2) {
         std::fs::create_dir_all(folder).unwrap();
         let root = doc.root_element();
-        let page = (root.final_layout().size.height as f64).max(root.scrollable_overflow().y1).max(FH).ceil();
+        let page = (root.final_layout().size.height as f64).max(root.scrollable_overflow().y1).max(fh()).ceil();
         for (k, (l, &id)) in layers.iter_mut().zip(&ids).enumerate() {
             let clamp = |v: f64, max: f64| v.round().clamp(0.0, max) as usize;
             let (mut x0, mut y0) = (clamp(l["x"].as_f64().unwrap(), FW), clamp(l["y"].as_f64().unwrap(), page));
@@ -274,7 +274,7 @@ fn main() {
             scene.stroke(&Stroke::new(2.0), Affine::IDENTITY, ink, None, &rect, anyrender::AntiAliasing::Enabled);
         }
         let image = bake_one(&scene, 1.0);
-        save_png(Path::new(out), image.data.data(), FW as u32, FH as u32);
+        save_png(Path::new(out), image.data.data(), FW as u32, fh() as u32);
         eprintln!("{} camadas; contorno em {out}", layers.len());
     }
 }
@@ -299,7 +299,7 @@ mod tests {
         let card = doc.query_selector("#card").unwrap().unwrap();
         let mut alone = |part: PaintPart| {
             let mut scene = Scene::new();
-            paint_part(&mut scene, doc.as_mut(), 1.0, FW as u32, FH as u32, 0, 0, card, part);
+            paint_part(&mut scene, doc.as_mut(), 1.0, FW as u32, fh() as u32, 0, 0, card, part);
             bake_one(&scene, 1.0).data.data().to_vec()
         };
         let (boxed, text) = (alone(PaintPart::Box), alone(PaintPart::Text));
@@ -328,7 +328,7 @@ mod tests {
         let span = doc.query_selector("#s").unwrap().unwrap();
         let mut alone = |id: NodeId, part: PaintPart| {
             let mut scene = Scene::new();
-            paint_part(&mut scene, doc.as_mut(), 1.0, FW as u32, FH as u32, 0, 0, id, part);
+            paint_part(&mut scene, doc.as_mut(), 1.0, FW as u32, fh() as u32, 0, 0, id, part);
             bake_one(&scene, 1.0).data.data().to_vec()
         };
         let ink = |image: &[u8], xs: std::ops::Range<usize>| xs.into_iter().any(|x| (0..50).any(|y| image[(y * FW as usize + x) * 4 + 3] > 0));

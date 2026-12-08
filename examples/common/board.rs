@@ -14,7 +14,12 @@ use peniko::{Blob, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use std::{path::Path, sync::Arc};
 
 pub const FW: f64 = 1440.0;
-pub const FH: f64 = 900.0;
+/// The height, in CSS px, of every screen's viewport and box on the board: `CANVAS_FH` when it holds a number,
+/// 900 otherwise.
+pub fn fh() -> f64 {
+    static HEIGHT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *HEIGHT.get_or_init(|| std::env::var("CANVAS_FH").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0))
+}
 pub const GAP: f64 = 240.0;
 pub const COLS: usize = 8;
 pub const BOARD: Color = Color::from_rgb8(0xe9, 0xe7, 0xe2);
@@ -27,18 +32,18 @@ pub fn file_url(path: &Path) -> url::Url {
 
 /// Loads the HTML file at `path` as a 1440x900 document with [`anyfeedback_board::load`]. Must run inside a Tokio runtime.
 pub fn load(path: &Path) -> HtmlDocument {
-    anyfeedback_board::load(&file_url(path), (FW, FH))
+    anyfeedback_board::load(&file_url(path), (FW, fh()))
 }
 
 /// Parses the HTML file at `path` as a 1440x900 document with [`anyfeedback_board::open`], waiting at most `wait`
 /// for its linked resources. Must run inside a Tokio runtime.
 pub fn open(path: &Path, wait: std::time::Duration) -> (HtmlDocument, Arc<Provider>) {
-    anyfeedback_board::open(&file_url(path), (FW, FH), wait)
+    anyfeedback_board::open(&file_url(path), (FW, fh()), wait)
 }
 
-/// The `FW` x `FH` boxes, in board units, of screens whose top-left corners are `origins`.
+/// The `FW` x `fh()` boxes, in board units, of screens whose top-left corners are `origins`.
 pub fn rects(origins: &[(f64, f64)]) -> Vec<Rect> {
-    origins.iter().map(|&o| Rect::from_origin_size(o, (FW, FH))).collect()
+    origins.iter().map(|&o| Rect::from_origin_size(o, (FW, fh()))).collect()
 }
 
 /// A CSS selector for the DOM element `node_id` of `doc` stands for (itself, or the element holding it when it is
@@ -131,7 +136,7 @@ pub fn label(text: &str, width: f64, centered: bool) -> Scene {
 
 /// Records the viewport paint of `doc` over a white 1440x900 page with [`anyfeedback_board::paint`].
 pub fn paint(doc: &mut HtmlDocument) -> Scene {
-    anyfeedback_board::paint(doc, (FW, FH))
+    anyfeedback_board::paint(doc, (FW, fh()))
 }
 
 /// Loads the HTML file at `path` with [`load`] and records its paint with [`paint`].
@@ -141,7 +146,7 @@ pub fn record(path: &Path) -> Scene {
 
 /// Rasterizes the 1440x900 page `scene` on the CPU at `scale` with [`anyfeedback_board::bake_one`].
 pub fn bake_one(scene: &Scene, scale: f64) -> ImageData {
-    anyfeedback_board::bake_one(scene, (FW, FH), scale)
+    anyfeedback_board::bake_one(scene, (FW, fh()), scale)
 }
 
 /// Rasterizes each recorded screen once on the CPU at `LOD` scale, the texture drawn in place of the display
@@ -159,14 +164,14 @@ pub fn visible(origins: &[(f64, f64)], cam: (f64, f64, f64), view_w: f64, view_h
 /// The top-left corners, in board units, of `count` screens laid out in rows of `COLS` columns `GAP` apart.
 pub fn grid(count: usize) -> Vec<(f64, f64)> {
     (0..count)
-        .map(|k| ((k % COLS) as f64 * (FW + GAP), (k / COLS) as f64 * (FH + GAP)))
+        .map(|k| ((k % COLS) as f64 * (FW + GAP), (k / COLS) as f64 * (fh() + GAP)))
         .collect()
 }
 
 /// The width and height, in board units, from the board origin to the far corner of the furthest screen whose
 /// top-left corners are `origins` or box of `extra`.
 pub fn board_size(origins: &[(f64, f64)], extra: &[Rect]) -> (f64, f64) {
-    let far = origins.iter().map(|&(x, y)| (x + FW, y + FH)).chain(extra.iter().map(|r| (r.x1, r.y1)));
+    let far = origins.iter().map(|&(x, y)| (x + FW, y + fh())).chain(extra.iter().map(|r| (r.x1, r.y1)));
     far.fold((0.0, 0.0), |(w, h), (x, y)| (f64::max(w, x), f64::max(h, y)))
 }
 
@@ -252,12 +257,12 @@ pub fn flow(folder: &Path) -> Flow {
     Flow { ids, labels, files, origins, decisions, anchors, edges }
 }
 
-/// The boxes, in board units, of a board's nodes: one `FW` x `FH` box per screen at its top-left corner in
+/// The boxes, in board units, of a board's nodes: one `FW` x `fh()` box per screen at its top-left corner in
 /// `origins`, then the box of each decision in `decisions`.
 pub fn nodes(origins: &[(f64, f64)], decisions: &[(String, Rect)]) -> Vec<Rect> {
     origins
         .iter()
-        .map(|&o| Rect::from_origin_size(o, (FW, FH)))
+        .map(|&o| Rect::from_origin_size(o, (FW, fh())))
         .chain(decisions.iter().map(|(_, r)| *r))
         .collect()
 }
@@ -463,7 +468,7 @@ pub fn draw_flow(
 ) {
     let boxes: Vec<Rect> = origins
         .iter()
-        .map(|&o| Rect::from_origin_size(o, (FW, FH)))
+        .map(|&o| Rect::from_origin_size(o, (FW, fh())))
         .chain(decisions.iter().map(|(r, _)| *r))
         .collect();
     draw_edges(painter, &boxes, edges, edge_labels, origins.len(), cam);
@@ -546,7 +551,7 @@ mod tests {
         .unwrap();
         let f = flow(&folder);
         std::fs::remove_dir_all(&folder).unwrap();
-        let below = Rect::new(FW / 2.0 - DECISION_W / 2.0, FH + 400.0, FW / 2.0 + DECISION_W / 2.0, FH + 400.0 + DECISION_H);
+        let below = Rect::new(FW / 2.0 - DECISION_W / 2.0, fh() + 400.0, FW / 2.0 + DECISION_W / 2.0, fh() + 400.0 + DECISION_H);
         assert_eq!(f.decisions, vec![("Gerente?".to_string(), below)]);
         assert_eq!(f.edges, vec![(0, 2, String::new()), (2, 1, "Sim".to_string())]);
         assert_eq!(f.anchors, vec![Some(0)]);
@@ -562,10 +567,10 @@ mod edge_tests {
     #[test]
     fn arrow_leaves_and_enters_the_facing_sides() {
         let (_, tip, dir) = edge_paths(&nodes(&[(0.0, 0.0), (FW + 200.0, 0.0)], &[]), &[(0, 1)], usize::MAX).remove(0);
-        assert_eq!((tip, dir), (Point::new(FW + 200.0, FH / 2.0), Vec2::new(1.0, 0.0)));
-        let (path, tip, dir) = edge_paths(&nodes(&[(0.0, 0.0), (0.0, FH + 300.0)], &[]), &[(0, 1)], usize::MAX).remove(0);
-        assert_eq!((tip, dir), (Point::new(FW / 2.0, FH + 300.0), Vec2::new(0.0, 1.0)));
-        assert_eq!(path.elements()[0], peniko::kurbo::PathEl::MoveTo(Point::new(FW / 2.0, FH)));
+        assert_eq!((tip, dir), (Point::new(FW + 200.0, fh() / 2.0), Vec2::new(1.0, 0.0)));
+        let (path, tip, dir) = edge_paths(&nodes(&[(0.0, 0.0), (0.0, fh() + 300.0)], &[]), &[(0, 1)], usize::MAX).remove(0);
+        assert_eq!((tip, dir), (Point::new(FW / 2.0, fh() + 300.0), Vec2::new(0.0, 1.0)));
+        assert_eq!(path.elements()[0], peniko::kurbo::PathEl::MoveTo(Point::new(FW / 2.0, fh())));
     }
 
     /// An arrow whose straight line would cross a screen between its ends arcs over it onto the top of its target.
@@ -584,14 +589,14 @@ mod edge_tests {
     /// to the upper target.
     #[test]
     fn arrows_sharing_a_side_get_points_of_their_own() {
-        let origins = [(0.0, 0.0), (FW + 400.0, 1.2 * FH), (FW + 400.0, -1.2 * FH)];
+        let origins = [(0.0, 0.0), (FW + 400.0, 1.2 * fh()), (FW + 400.0, -1.2 * fh())];
         let paths = edge_paths(&nodes(&origins, &[]), &[(0, 1), (0, 2)], usize::MAX);
         let start = |k: usize| match paths[k].0.elements()[0] {
             peniko::kurbo::PathEl::MoveTo(p) => p,
             _ => panic!("a start"),
         };
-        assert_eq!(start(1), Point::new(FW, FH / 3.0));
-        assert_eq!(start(0), Point::new(FW, 2.0 * FH / 3.0));
+        assert_eq!(start(1), Point::new(FW, fh() / 3.0));
+        assert_eq!(start(0), Point::new(FW, 2.0 * fh() / 3.0));
     }
 }
 
@@ -604,9 +609,9 @@ mod route_tests {
     #[test]
     fn arrow_takes_the_other_axis_when_the_first_is_blocked() {
         let boxes = [
-            Rect::new(0.0, 0.0, FW, FH),
-            Rect::new(FW + 80.0, 0.0, 2.0 * FW + 80.0, FH),
-            Rect::new(FW / 2.0 - DECISION_W / 2.0, FH + 160.0, FW / 2.0 + DECISION_W / 2.0, FH + 160.0 + DECISION_H),
+            Rect::new(0.0, 0.0, FW, fh()),
+            Rect::new(FW + 80.0, 0.0, 2.0 * FW + 80.0, fh()),
+            Rect::new(FW / 2.0 - DECISION_W / 2.0, fh() + 160.0, FW / 2.0 + DECISION_W / 2.0, fh() + 160.0 + DECISION_H),
         ];
         let (out, inn, top) = edge_route(&boxes, 2, 1);
         assert_eq!((out, inn, top), (Vec2::new(0.0, -1.0), Vec2::new(0.0, 1.0), None));
@@ -623,13 +628,13 @@ mod diamond_tests {
     #[test]
     fn arrows_meet_a_diamond_at_its_vertex() {
         let boxes = [
-            Rect::new(0.0, 0.0, FW, FH),
-            Rect::new(0.0, -2.0 * FH, FW, -FH),
-            Rect::new(FW / 2.0 - DECISION_W / 2.0, FH + 400.0, FW / 2.0 + DECISION_W / 2.0, FH + 400.0 + DECISION_H),
+            Rect::new(0.0, 0.0, FW, fh()),
+            Rect::new(0.0, -2.0 * fh, FW, -fh()),
+            Rect::new(FW / 2.0 - DECISION_W / 2.0, fh() + 400.0, FW / 2.0 + DECISION_W / 2.0, fh() + 400.0 + DECISION_H),
         ];
         let paths = edge_paths(&boxes, &[(2, 0), (2, 1)], 2);
         for (path, _, _) in &paths {
-            assert_eq!(path.elements()[0], peniko::kurbo::PathEl::MoveTo(Point::new(FW / 2.0, FH + 400.0)));
+            assert_eq!(path.elements()[0], peniko::kurbo::PathEl::MoveTo(Point::new(FW / 2.0, fh() + 400.0)));
         }
     }
 }

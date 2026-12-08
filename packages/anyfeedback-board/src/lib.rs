@@ -38,6 +38,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 const UPLOAD_BUDGET: usize = 6 << 20;
 pub const LIVE_ZOOM: f64 = LOD;
 pub const LIVE_MAX: usize = 4;
+const LIVE_KEEP: usize = 12;
 pub const LIVE_FRAME: Duration = Duration::from_millis(16);
 const LIVE_LOAD: Duration = Duration::from_secs(5);
 const REPAINT_SHARE: f64 = 0.6;
@@ -440,10 +441,9 @@ pub struct Frame {
     pub at: (u32, u32),
 }
 
-/// A screen playing its animations: the thread started by [`spawn_live`] stops once `stop` is set, and `frame` holds its
-/// latest frame.
 pub struct Live {
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     frame: Arc<Mutex<Option<Arc<Frame>>>>,
     rect: Rect,
 }
@@ -477,8 +477,9 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
 /// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`, and a second thread that rasterizes what the
 /// first records, so one frame is rasterized while the next is resolved and recorded. Until stopped, while
-/// [`live_piece`] finds part of the page in sight for the camera and view in `view`, the first thread resolves its style
-/// and layout at the seconds elapsed since it opened, records with [`paint_within`] only the part in sight and hands the
+/// [`live_piece`] finds part of the page in sight for the camera and view in `view` and the screen is not paused, the
+/// first thread resolves its style and layout at the seconds the page has played (the time it spent in sight and not
+/// paused since it opened), records with [`paint_within`] only the part in sight and hands the
 /// recording to the second, waiting while the second is still busy with the one before; it does so at most once every
 /// `LIVE_FRAME` while the piece covers at least a quarter of the view, every two while it covers at least a twentieth,
 /// and every four otherwise. When the piece and scale are those of the previous recording and
@@ -494,8 +495,8 @@ pub fn spawn_live(
     handle: tokio::runtime::Handle,
 ) -> Live {
     let size = (rect.width(), rect.height());
-    let live = Live { stop: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect };
-    let (stop, slot) = (live.stop.clone(), live.frame.clone());
+    let live = Live { stop: Arc::new(AtomicBool::new(false)), paused: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect };
+    let (stop, paused, slot) = (live.stop.clone(), live.paused.clone(), live.frame.clone());
     let (tx, rx) = std::sync::mpsc::sync_channel::<(Scene, f64, (u32, u32, u32, u32), Rect)>(1);
     std::thread::spawn(move || {
         let mut last: Option<(Scene, (u32, u32, u32, u32), f64, Vec<u8>)> = None;
@@ -529,17 +530,22 @@ pub fn spawn_live(
     std::thread::spawn(move || {
         let _guard = handle.enter();
         let (mut doc, _) = open(&url, size, LIVE_LOAD);
-        let start = Instant::now();
+        let (mut clock, mut tick) = (Duration::ZERO, Instant::now());
         while !stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             let View { cam, w, h, .. } = *view.lock().unwrap();
             let mut every = LIVE_FRAME;
-            if let Some((scale, piece)) = live_piece(rect, cam, w, h) {
+            let sight = live_piece(rect, cam, w, h).filter(|_| !paused.load(Ordering::Relaxed));
+            if sight.is_some() {
+                clock += began - tick;
+            }
+            tick = began;
+            if let Some((scale, piece)) = sight {
                 let (x, y, pw, ph) = piece;
                 let share = pw as f64 * ph as f64 * (cam.0 / scale).powi(2) / (w * h).max(1.0);
                 every = LIVE_FRAME * if share >= 0.25 { 1 } else if share >= 0.05 { 2 } else { 4 };
                 let seen = Rect::new(x as f64 / scale, y as f64 / scale, (x + pw) as f64 / scale, (y + ph) as f64 / scale);
-                doc.as_mut().resolve(start.elapsed().as_secs_f64());
+                doc.as_mut().resolve(clock.as_secs_f64());
                 let scene = paint_within(&mut doc, size, seen);
                 if tx.send((scene, scale, piece, seen)).is_err() {
                     break;
@@ -1183,9 +1189,10 @@ impl Engine {
 
     /// Chooses which of the screens `shown` play their animations at camera `cam` in a `view_w` x `view_h` view: those
     /// marked `animated` whose page is at its current size, at zoom `LIVE_ZOOM` or above, the `LIVE_MAX` nearest the
-    /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, stops the screens no longer chosen or whose
-    /// box changed, and
-    /// returns the latest [`Frame`] of each chosen screen that has one.
+    /// view's centre. Starts [`spawn_live`] for a chosen screen not yet playing, pauses the playing screens no longer
+    /// chosen and resumes those chosen again, stops the screens whose box changed and, while more than `LIVE_KEEP`
+    /// remain, the paused ones farthest from the view's centre, and returns the latest [`Frame`] of each remaining screen
+    /// that has one.
     fn play(&mut self, shown: &[usize], cam: (f64, f64, f64), view_w: f64, view_h: f64) -> HashMap<usize, Arc<Frame>> {
         let (zoom, px, py) = cam;
         let (cx, cy) = (px + view_w / zoom / 2.0, py + view_h / zoom / 2.0);
@@ -1207,7 +1214,17 @@ impl Engine {
         };
         chosen.sort_by(|a, b| far(a).total_cmp(&far(b)));
         chosen.truncate(LIVE_MAX);
-        self.live.retain(|k, live| chosen.contains(k) && live.rect == self.rects[*k]);
+        self.live.retain(|k, live| live.rect == self.rects[*k]);
+        for (k, live) in &self.live {
+            live.paused.store(!chosen.contains(k), Ordering::Relaxed);
+        }
+        if self.live.len() > LIVE_KEEP {
+            let mut idle: Vec<usize> = self.live.keys().copied().filter(|k| !chosen.contains(k)).collect();
+            idle.sort_by(|a, b| far(b).total_cmp(&far(a)));
+            for k in idle.into_iter().take(self.live.len() - LIVE_KEEP) {
+                self.live.remove(&k);
+            }
+        }
         for &k in &chosen {
             if !self.live.contains_key(&k)
                 && let Some(url) = self.urls.get(k)
@@ -1227,7 +1244,7 @@ impl Engine {
     /// view's top-left corner in board units) in a `view_w` x `view_h` view, over `background` when set. First passes
     /// the camera and view on to the loaders (letting them start), stores the screens they have finished, replacing the
     /// earlier version of a screen sent again and dropping its pieces, and stores the pieces the bakers have finished. At
-    /// or below `TINY` zoom the board is drawn as its mosaic after rebuilding the tiles that changed: all of them when
+    /// or below `TINY` zoom the playing screens are paused and the board is drawn as its mosaic after rebuilding the tiles that changed: all of them when
     /// there are none yet, otherwise, once `MOSAIC_EVERY` has passed since the last rebuild finished, as many per frame as
     /// fit in `UPLOAD_BUDGET` (at least one), calling the engine's `wake` while some are left and, for a rebuild put off,
     /// once it is due; the bakers' queue is emptied. Above it, each visible screen is drawn as [`draw_board`] draws it at
@@ -1281,7 +1298,9 @@ impl Engine {
         self.receive_bands();
         let mut spent = 0;
         if zoom <= TINY {
-            self.live.clear();
+            for live in self.live.values() {
+                live.paused.store(true, Ordering::Relaxed);
+            }
             self.jobs.0.lock().unwrap().queue.clear();
             if !self.stale.is_empty()
                 && (self.tiles.is_empty() || self.mosaic_at.elapsed() >= MOSAIC_EVERY)
