@@ -592,6 +592,16 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
     scene
 }
 
+/// The border box in CSS px of the first element of `doc` matching the CSS `selector`, as laid out at its current scroll;
+/// `None` when the selector does not parse or matches nothing. The layout must be resolved before.
+pub fn element_box(doc: &HtmlDocument, selector: &str) -> Option<Rect> {
+    let d = doc.as_ref();
+    let node = d.get_node(d.query_selector(selector).ok()??)?;
+    let p = node.absolute_position(0.0, 0.0);
+    let size = node.final_layout().size;
+    Some(Rect::from_origin_size((p.x as f64, p.y as f64), (size.width as f64, size.height as f64)))
+}
+
 /// Scrolls `doc` as a wheel turned at the viewport point `at` (CSS px) does in a browser: by `dx`, `dy` CSS px (positive
 /// to the right and down) on the element under `at`, passing what it cannot take to its nearest ancestor that can still
 /// scroll that way and finally to the page itself, each clamped to its scroll range; with no element under `at` the page
@@ -2227,6 +2237,22 @@ mod tests {
         let path = std::env::temp_dir().join(format!("anyfeedback-board-{name}-{}.html", std::process::id()));
         std::fs::write(&path, html).unwrap();
         Url::from_file_path(path).unwrap()
+    }
+
+    #[test]
+    fn an_element_box_is_where_the_selector_lays_out() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handle = runtime.handle().clone();
+        let url = page("boxed", "<body style='margin:0'><div style='height:100px'></div><p id=b style='margin:0 0 0 10px;width:50px;height:20px'></p></body>");
+        let (found, none, bad) = std::thread::spawn(move || {
+            let _g = handle.enter();
+            let doc = load(&url, (200.0, 400.0));
+            (element_box(&doc, "#b"), element_box(&doc, "img"), element_box(&doc, "[[["))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(found, Some(Rect::new(10.0, 100.0, 60.0, 120.0)));
+        assert_eq!((none, bad), (None, None));
     }
 
     #[test]
