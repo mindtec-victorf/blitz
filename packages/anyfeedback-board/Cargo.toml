@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 anyrender = { workspace = true }
-anyrender_vello_cpu = { workspace = true, features = ["multithreading"] }
+anyrender_vello_cpu = { workspace = true }
 anyrender_vello_gpu = { workspace = true }
 blitz-dom = { workspace = true }
 blitz-html = { workspace = true }
