@@ -413,12 +413,11 @@ pub struct Baked {
     pub animated: bool,
 }
 
-/// The upper sheets of one piece of a page with glass: for each glass `i`, the image of sheet `i + 1` cut to its
-/// [`sheet_area`] and the texture pixel of its top-left corner, or none when the sheet paints nothing in the piece.
 pub type Uppers = Vec<Option<(ImageData, (u32, u32))>>;
 
 /// The piece `piece` of the page whose display list is `scene` rasterized at `scale` with [`bake_piece`], with no upper
-/// sheets when `glass` is none; with `glass`, its sheet 0 rasterized the same way and its upper sheets as [`Uppers`].
+/// sheets when `glass` is none; with `glass`, its sheet 0 rasterized the same way and its upper sheets: for each glass `i`, sheet `i + 1` cut to its [`sheet_area`]
+/// with the texture pixel of its top-left corner, or none when that sheet paints nothing in the piece.
 pub fn bake_plate(
     scene: &Scene,
     glass: Option<&glass::Split>,
@@ -498,7 +497,7 @@ pub fn baked(doc: &mut HtmlDocument, size: (f64, f64)) -> Baked {
 pub fn baked_scene(scene: Scene, size: (f64, f64), animated: bool) -> Baked {
     let tiny = bake_one(&scene, size, TINY);
     let blank = blank_strips(&scene, size);
-    let glass = Some(glass::split(&scene)).filter(|s| !s.glasses.is_empty()).map(Arc::new);
+    let glass = glass::BLUR.then(|| glass::split(&scene)).filter(|s| !s.glasses.is_empty()).map(Arc::new);
     let (quarter, quarter_up) = quarter_pieces(&scene, size, &blank, glass.as_deref())
         .into_iter()
         .map(|q| match q {
@@ -612,7 +611,7 @@ pub fn spawn_live(
         type Kept = (Scene, Option<((u32, u32, u32, u32), Vec<u8>)>);
         let mut last: Option<((u32, u32, u32, u32), f64, Vec<Kept>)> = None;
         while let Ok((scene, scale, piece, seen)) = rx.recv() {
-            let cut = glass::split(&scene);
+            let cut = if glass::BLUR { glass::split(&scene) } else { glass::Split { sheets: vec![scene], glasses: Vec::new() } };
             let mut old = last
                 .take()
                 .filter(|(p, s, kept)| *p == piece && *s == scale && kept.len() == cut.sheets.len())

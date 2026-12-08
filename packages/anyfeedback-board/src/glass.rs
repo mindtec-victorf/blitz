@@ -2,6 +2,8 @@ use anyrender::Scene;
 #[cfg(test)]
 use anyrender::recording::{LayerCommand, RenderCommand};
 
+pub const BLUR: bool = false;
+
 pub struct Split {
     pub sheets: Vec<Scene>,
     pub glasses: Vec<anyrender_vello_gpu::quads::Cut>,
