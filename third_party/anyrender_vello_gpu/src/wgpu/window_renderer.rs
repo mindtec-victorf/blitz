@@ -698,11 +698,8 @@ fn simple(scene: &anyrender::Scene) -> bool {
 }
 
 /// The parts of a `size` window that `scene` may draw on, as rectangles on a 64 px grid (one per run of covered cells
-/// in a row): the device bounding boxes of its fills, strokes (grown by half the line width), glyph runs (each glyph
-/// position grown by twice the font size), box shadows (grown by the offset, spread and three standard deviations)
-/// and the clips of its layers with filters. Empty when it draws nothing.
+/// in a row): the cells under the [`super::stamp::command_bounds`] of its commands. Empty when it draws nothing.
 fn coverage(scene: &anyrender::Scene, size: (u32, u32)) -> Vec<kurbo::Rect> {
-    use kurbo::Shape;
     const CELL: f64 = 64.0;
     let cols = (size.0 as f64 / CELL).ceil() as usize;
     let rows = (size.1 as f64 / CELL).ceil() as usize;
@@ -720,28 +717,8 @@ fn coverage(scene: &anyrender::Scene, size: (u32, u32)) -> Vec<kurbo::Rect> {
             }
         }
     };
-    for cmd in &scene.commands {
-        match cmd {
-            RenderCommand::Fill(c) => mark(c.transform.transform_rect_bbox(c.shape.bounding_box())),
-            RenderCommand::Stroke(c) => {
-                mark(c.transform.transform_rect_bbox(c.shape.bounding_box().inflate(c.style.width, c.style.width)))
-            }
-            RenderCommand::GlyphRun(c) => {
-                let pad = c.font_size as f64 * 2.0;
-                for g in &c.glyphs {
-                    let p = kurbo::Rect::new(g.x as f64 - pad, g.y as f64 - pad, g.x as f64 + pad, g.y as f64 + pad);
-                    mark(c.transform.transform_rect_bbox(p));
-                }
-            }
-            RenderCommand::BoxShadow(c) => {
-                let grow = c.spread.abs() + 3.0 * c.std_dev + c.offset.x.abs().max(c.offset.y.abs()) + 1.0;
-                mark(c.transform.transform_rect_bbox(c.box_shape.rect.inflate(grow, grow)));
-            }
-            RenderCommand::PushLayer(c) if c.filter.is_some() => {
-                mark(c.transform.transform_rect_bbox(c.clip.bounding_box()))
-            }
-            _ => {}
-        }
+    for r in scene.commands.iter().filter_map(super::stamp::command_bounds) {
+        mark(r);
     }
     let mut rects = Vec::new();
     for y in 0..rows {

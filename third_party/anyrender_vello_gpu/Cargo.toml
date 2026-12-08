@@ -44,6 +44,10 @@ path = "src/lib.rs"
 name = "anti_aliasing"
 path = "tests/anti_aliasing.rs"
 
+[[test]]
+name = "stamp"
+path = "tests/stamp.rs"
+
 [dependencies.anyrender]
 version = "0.15.0"
 

@@ -1,4 +1,5 @@
 mod scene;
+pub mod stamp;
 mod window_renderer;
 
 pub use scene::{ExternalTextures, ImageManager, VelloGpuScenePainter};
