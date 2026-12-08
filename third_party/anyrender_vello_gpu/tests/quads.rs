@@ -258,12 +258,14 @@ fn a_wide_backdrop_matches_the_gaussian() {
     }
 }
 
-/// Draws one `Source::Shadow` quad of `shadow` (radius 0, standard deviation `sigma`, cut out by `cut`) in opaque
-/// black over the whole of a 64 x 48 transparent target and reads the target back.
+/// The pixels [`shadow_px_round`] gives for `shadow` with corner radius 0.
 fn shadow_px(shadow: Rect, sigma: f32, cut: Option<(Rect, f32)>) -> Option<Vec<u8>> {
     shadow_px_round(shadow, 0.0, sigma, cut)
 }
 
+/// Draws one `Source::Shadow` quad of `shadow` (corner radius `radius`, standard deviation `sigma`, cut out by `cut`)
+/// in opaque black over the whole of a 64 x 48 transparent target and returns the target's RGBA pixels, or `None`
+/// without an adapter.
 fn shadow_px_round(shadow: Rect, radius: f32, sigma: f32, cut: Option<(Rect, f32)>) -> Option<Vec<u8>> {
     use anyrender_vello_gpu::quads::{Quad, Source};
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {

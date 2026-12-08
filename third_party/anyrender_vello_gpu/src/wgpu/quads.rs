@@ -35,7 +35,9 @@ pub struct Quad {
 /// `Source::Backdrop` quad over its clip on the screen (intersected with the clips open around it), with the blur's
 /// standard deviation and the corner radius in screen pixels, and its clip is open until its `PopLayer`. A box shadow
 /// cast outside its box under a transform without rotation or skew becomes a [`shadow_quad`] (intersected with the clips
-/// open around it); an inset shadow cannot be drawn as quads.
+/// open around it); an inset shadow cannot be drawn as quads. A solid fill of a shape [`rounded`] accepts with a radius above
+/// zero, under a transform without rotation or skew, becomes a `Source::Shadow` quad of that box and radius on the
+/// screen with standard deviation 0 and no cut (intersected with the clips open around it).
 pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
     let mut clips: Vec<Rect> = Vec::new();
     let mut out = Vec::new();
