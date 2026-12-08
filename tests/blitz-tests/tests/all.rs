@@ -116,6 +116,7 @@ mod transform_viewport_scale;
 mod inline_flex_baseline;
 mod table_row_opacity;
 mod date_input;
+mod flex_padding_floor;
 mod hit_flattened_transform;
 mod inline_box_edges;
 mod ua_stylesheet_order;

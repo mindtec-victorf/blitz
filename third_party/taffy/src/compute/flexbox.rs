@@ -300,7 +300,7 @@ pub fn compute_flexbox_layout(
 
     // The size of the container should be floored by the padding and border
     let styled_based_known_dimensions =
-        known_dimensions.or(min_max_definite_size.or(clamped_style_size).maybe_max(padding_border_sum));
+        known_dimensions.or(min_max_definite_size.or(clamped_style_size)).maybe_max(padding_border_sum);
 
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
