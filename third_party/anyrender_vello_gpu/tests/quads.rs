@@ -257,3 +257,78 @@ fn a_wide_backdrop_matches_the_gaussian() {
         }
     }
 }
+
+/// Draws one `Source::Shadow` quad of `shadow` (radius 0, standard deviation `sigma`, cut out by `cut`) in opaque
+/// black over the whole of a 64 x 48 transparent target and reads the target back.
+fn shadow_px(shadow: Rect, sigma: f32, cut: Option<(Rect, f32)>) -> Option<Vec<u8>> {
+    use anyrender_vello_gpu::quads::{Quad, Source};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::default() },
+        flags: wgpu::InstanceFlags::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    let handle = pollster::block_on(DeviceHandle::new_from_compatible_surface(instance, None, None, None)).ok()?;
+    let (w, h) = (64u32, 48u32);
+    let target = BufferRenderer::new(BufferRendererConfig { width: w, height: h, usage: wgpu::TextureUsages::RENDER_ATTACHMENT }, handle.clone(), 0);
+    let list = vec![Quad {
+        source: Source::Shadow { shadow, radius: 0.0, sigma, cut },
+        nearest: false,
+        rect: Rect::new(0.0, 0.0, w as f64, h as f64),
+        uv: Affine::IDENTITY,
+        color: [0.0, 0.0, 0.0, 1.0],
+    }];
+    let mut quad_renderer = QuadRenderer::new(&handle.device, &handle.queue, wgpu::TextureFormat::Rgba8Unorm);
+    let mut encoder = handle.device.create_command_encoder(&Default::default());
+    let textures = ExternalTextures::default();
+    quad_renderer.draw(&handle.device, &handle.queue, &mut encoder, &target.target_texture_view(), (w, h), Some([0.0; 4]), &list, textures.views());
+    handle.queue.submit([encoder.finish()]);
+    let mut out = vec![0; (w * h * 4) as usize];
+    target.copy_texture_to_buffer(&mut out);
+    Some(out)
+}
+
+/// The share of a unit Gaussian of standard deviation `sigma` between `a` and `b`.
+fn gauss_share(a: f64, b: f64, sigma: f64) -> f64 {
+    let n = 2000;
+    let (lo, hi) = (a.max(-8.0 * sigma), b.min(8.0 * sigma));
+    if hi <= lo {
+        return 0.0;
+    }
+    let step = (hi - lo) / n as f64;
+    (0..n).map(|i| {
+        let t = lo + (i as f64 + 0.5) * step;
+        (-(t * t) / (2.0 * sigma * sigma)).exp() * step
+    }).sum::<f64>() / (sigma * (2.0 * std::f64::consts::PI).sqrt())
+}
+
+#[test]
+fn a_shadow_quad_is_the_blurred_box() {
+    let (shadow, sigma) = (Rect::new(16.0, 12.0, 48.0, 36.0), 4.0);
+    let Some(px) = shadow_px(shadow, sigma as f32, None) else {
+        eprintln!("Skipping GPU shadow test: no adapter/device available");
+        return;
+    };
+    for y in (0..48u32).step_by(3) {
+        for x in (0..64u32).step_by(3) {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            let want = 255.0 * gauss_share(shadow.x0 - cx, shadow.x1 - cx, sigma) * gauss_share(shadow.y0 - cy, shadow.y1 - cy, sigma);
+            let got = px[((y * 64 + x) * 4 + 3) as usize] as f64;
+            assert!((got - want).abs() <= 3.0, "({x},{y}): got {got}, want {want:.1}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_shadow_leaves_its_box_alone() {
+    let cut = Rect::new(20.0, 16.0, 44.0, 32.0);
+    let Some(px) = shadow_px(Rect::new(16.0, 12.0, 48.0, 36.0), 4.0, Some((cut, 0.0))) else {
+        eprintln!("Skipping GPU shadow test: no adapter/device available");
+        return;
+    };
+    let a = |x: u32, y: u32| px[((y * 64 + x) * 4 + 3) as usize];
+    assert_eq!(a(32, 24), 0);
+    assert_eq!(a(21, 17), 0);
+    assert!(a(18, 24) > 100, "{}", a(18, 24));
+}

@@ -11,6 +11,7 @@ pub enum Source {
     Resource(ResourceId),
     Image(ImageData),
     Backdrop { sigma: f32, radius: f32, matrix: Option<[f32; 20]> },
+    Shadow { shadow: Rect, radius: f32, sigma: f32, cut: Option<(Rect, f32)> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,7 +33,9 @@ pub struct Quad {
 /// in every channel. Fills that end up empty are left out. A `PushLayer` with normal blending, full opacity, no filter, a
 /// backdrop filter [`glass`] accepts, a transform without rotation or skew and a clip [`rounded`] accepts becomes a
 /// `Source::Backdrop` quad over its clip on the screen (intersected with the clips open around it), with the blur's
-/// standard deviation and the corner radius in screen pixels, and its clip is open until its `PopLayer`.
+/// standard deviation and the corner radius in screen pixels, and its clip is open until its `PopLayer`. A box shadow
+/// cast outside its box under a transform without rotation or skew becomes a [`shadow_quad`] (intersected with the clips
+/// open around it); an inset shadow cannot be drawn as quads.
 pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
     let mut clips: Vec<Rect> = Vec::new();
     let mut out = Vec::new();
@@ -42,6 +45,15 @@ pub fn quads(commands: &[RenderCommand]) -> Option<Vec<Quad>> {
                 let r = single(&rects(&c.clip)?)?;
                 let r = screen(c.transform, r)?;
                 clips.push(clips.last().map_or(r, |top| top.intersect(r)));
+            }
+            RenderCommand::BoxShadow(b) => {
+                let mut q = shadow_quad(b)?;
+                if let Some(top) = clips.last() {
+                    q.rect = q.rect.intersect(*top);
+                }
+                if q.rect.width() > 0.0 && q.rect.height() > 0.0 {
+                    out.push(q);
+                }
             }
             RenderCommand::PushLayer(l) if l.backdrop_filter.is_some() => {
                 let mut q = backdrop_quad(l)?;
@@ -118,6 +130,33 @@ pub fn backdrop_quad(l: &anyrender::recording::LayerCommand) -> Option<Quad> {
     let rect = screen(l.transform, clip)?;
     let source = Source::Backdrop { sigma: sigma * scale as f32, radius: (radius * scale) as f32, matrix };
     Some(Quad { source, nearest: false, rect, uv: Affine::IDENTITY, color: [0.0; 4] })
+}
+
+/// The `Source::Shadow` quad of the box shadow `b` on the screen: the shadow's box (its box spread and moved by its
+/// offset) with its average corner radius and the blur's standard deviation in screen pixels, its color premultiplied,
+/// cut out by the box and its average radius for an `Outset` shadow and not cut for an `OutsetUnclipped` one, over the
+/// shadow's box grown by three standard deviations. `None` for an inset shadow or a transform with rotation or skew.
+pub fn shadow_quad(b: &anyrender::recording::BoxShadowCommand) -> Option<Quad> {
+    use anyrender::BoxShadowKind as K;
+    if b.kind == K::Inset {
+        return None;
+    }
+    let geometry = anyrender::BoxShadowGeometry::new(&b.box_shape, b.offset, b.spread, b.std_dev, b.kind);
+    let [a, _, _, d, _, _] = b.transform.as_coeffs();
+    let scale = (a * d).abs().sqrt();
+    let shadow = screen(b.transform, geometry.shadow.rect)?;
+    let sigma = geometry.std_dev * scale;
+    let cut = (b.kind == K::Outset)
+        .then(|| screen(b.transform, b.box_shape.rect).map(|r| (r, (b.box_shape.average_radius() * scale) as f32)))
+        .flatten();
+    let [r, g, bl, al] = b.color.premultiply().components;
+    Some(Quad {
+        source: Source::Shadow { shadow, radius: (geometry.shadow.average_radius() * scale) as f32, sigma: sigma as f32, cut },
+        nearest: false,
+        rect: shadow.inflate(3.0 * sigma, 3.0 * sigma),
+        uv: Affine::IDENTITY,
+        color: [r, g, bl, al],
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -322,6 +361,9 @@ struct Vertex {
     uv: [f32; 2],
     rect: [f32; 4],
     color: [f32; 4],
+    shadow: [f32; 4],
+    cut: [f32; 4],
+    params: [f32; 4],
 }
 
 const SHADER: &str = r#"
@@ -330,23 +372,73 @@ struct V {
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) rect: vec4<f32>,
     @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) shadow: vec4<f32>,
+    @location(4) @interpolate(flat) cut: vec4<f32>,
+    @location(5) @interpolate(flat) params: vec4<f32>,
 };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
-@vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) rect: vec4<f32>, @location(3) color: vec4<f32>) -> V {
+@vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) rect: vec4<f32>, @location(3) color: vec4<f32>, @location(4) shadow: vec4<f32>, @location(5) cut: vec4<f32>, @location(6) params: vec4<f32>) -> V {
     var o: V;
     o.pos = vec4<f32>(pos, 0.0, 1.0);
     o.uv = uv;
     o.rect = rect;
     o.color = color;
+    o.shadow = shadow;
+    o.cut = cut;
+    o.params = params;
     return o;
+}
+fn rounded(p: vec2<f32>, b: vec4<f32>, r: f32) -> f32 {
+    let q = abs(p - (b.xy + b.zw) * 0.5) - ((b.zw - b.xy) * 0.5 - vec2<f32>(r));
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+fn erf2(x: vec2<f32>) -> vec2<f32> {
+    let s = sign(x);
+    let a = abs(x);
+    var y = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    y = y * y;
+    return s - s / (y * y);
+}
+fn along(x: f32, y: f32, sigma: f32, corner: f32, half: vec2<f32>) -> f32 {
+    let delta = min(half.y - corner - abs(y), 0.0);
+    let curved = half.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+    let i = 0.5 + 0.5 * erf2((x + vec2<f32>(-curved, curved)) * (0.70710678 / sigma));
+    return i.y - i.x;
+}
+fn blurred(p: vec2<f32>, b: vec4<f32>, corner: f32, sigma: f32) -> f32 {
+    let half = (b.zw - b.xy) * 0.5;
+    let q = p - (b.xy + b.zw) * 0.5;
+    let start = clamp(-3.0 * sigma, q.y - half.y, q.y + half.y);
+    let end = clamp(3.0 * sigma, q.y - half.y, q.y + half.y);
+    let step = (end - start) / 8.0;
+    var y = start + step * 0.5;
+    var v = 0.0;
+    for (var i = 0; i < 8; i++) {
+        v += along(q.x, q.y - y, sigma, min(corner, min(half.x, half.y)), half) * exp(-y * y / (2.0 * sigma * sigma)) * step;
+        y += step;
+    }
+    return v / (2.50662827 * sigma);
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
     let p = v.pos.xy;
     let cx = clamp(min(p.x + 0.5, v.rect.z) - max(p.x - 0.5, v.rect.x), 0.0, 1.0);
     let cy = clamp(min(p.y + 0.5, v.rect.w) - max(p.y - 0.5, v.rect.y), 0.0, 1.0);
     let size = vec2<f32>(textureDimensions(tex));
-    return textureSample(tex, smp, v.uv / size) * v.color * (cx * cy);
+    let sampled = textureSample(tex, smp, v.uv / size);
+    if (v.params.w < 0.5) {
+        return sampled * v.color * (cx * cy);
+    }
+    var a: f32;
+    if (v.params.y < 0.01) {
+        a = clamp(0.5 - rounded(p, v.shadow, v.params.x), 0.0, 1.0);
+    } else {
+        a = blurred(p, v.shadow, v.params.x, v.params.y);
+    }
+    if (v.params.w > 1.5) {
+        a *= clamp(rounded(p, v.cut, v.params.z) + 0.5, 0.0, 1.0);
+    }
+    return v.color * (a * cx * cy);
 }
 "#;
 
@@ -404,7 +496,7 @@ impl QuadRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -598,7 +690,7 @@ impl QuadRenderer {
         let mut batches: Vec<(wgpu::TextureView, bool, u32)> = Vec::new();
         for q in quads {
             let tex = match &q.source {
-                Source::Solid => self.white.clone(),
+                Source::Solid | Source::Shadow { .. } => self.white.clone(),
                 Source::Backdrop { .. } => continue,
                 Source::Resource(id) => match views.get(id) {
                     Some(v) => v.clone(),
@@ -631,6 +723,14 @@ impl QuadRenderer {
             };
             let r = q.rect;
             let (x0, y0, x1, y1) = (r.x0.floor(), r.y0.floor(), r.x1.ceil(), r.y1.ceil());
+            let f = |r: Rect| [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
+            let (shadow, cut, params) = match &q.source {
+                Source::Shadow { shadow, radius, sigma, cut } => {
+                    let (c, cr) = cut.unwrap_or((Rect::ZERO, 0.0));
+                    (f(*shadow), f(c), [*radius, *sigma, cr, if cut.is_some() { 2.0 } else { 1.0 }])
+                }
+                _ => ([0.0; 4], [0.0; 4], [0.0; 4]),
+            };
             let corner = |x: f64, y: f64| {
                 let p = q.uv * Point::new(x, y);
                 Vertex {
@@ -638,6 +738,9 @@ impl QuadRenderer {
                     uv: [p.x as f32, p.y as f32],
                     rect: [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32],
                     color: q.color,
+                    shadow,
+                    cut,
+                    params,
                 }
             };
             let (a, b, c, d) = (corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1));
@@ -926,6 +1029,44 @@ mod tests {
             shape: r.to_path(0.1),
             anti_aliasing: anyrender::AntiAliasing::Enabled,
         })
+    }
+
+    fn shadow(kind: anyrender::BoxShadowKind, std_dev: f64) -> RenderCommand {
+        RenderCommand::BoxShadow(anyrender::recording::BoxShadowCommand {
+            transform: Affine::translate((10.0, 20.0)) * Affine::scale(0.5),
+            box_shape: {
+                let r = kurbo::Vec2::new(8.0, 8.0);
+                let radii = anyrender::NonUniformRoundedRectRadii { top_left: r, top_right: r, bottom_right: r, bottom_left: r };
+                anyrender::NonUniformRoundedRect::new(Rect::new(0.0, 0.0, 200.0, 100.0), radii)
+            },
+            offset: kurbo::Vec2::new(0.0, 20.0),
+            spread: 4.0,
+            std_dev,
+            color: Color::from_rgba8(0, 0, 0, 128),
+            kind,
+        })
+    }
+
+    #[test]
+    fn a_box_shadow_becomes_a_shadow_quad() {
+        let list = quads(&[shadow(anyrender::BoxShadowKind::Outset, 10.0)]).expect("quads");
+        assert_eq!(list.len(), 1);
+        let q = &list[0];
+        match &q.source {
+            Source::Shadow { shadow, radius, sigma, cut } => {
+                assert_eq!(*shadow, Rect::new(8.0, 28.0, 112.0, 82.0));
+                assert!((radius - 6.0).abs() < 1e-4 && (sigma - 5.0).abs() < 1e-4, "{radius} {sigma}");
+                let (cut, cut_radius) = cut.expect("cut");
+                assert_eq!(cut, Rect::new(10.0, 20.0, 110.0, 70.0));
+                assert!((cut_radius - 4.0).abs() < 1e-4);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(q.rect, Rect::new(-7.0, 13.0, 127.0, 97.0));
+        assert!((q.color[3] - 128.0 / 255.0).abs() < 1e-3);
+        let unclipped = quads(&[shadow(anyrender::BoxShadowKind::OutsetUnclipped, 10.0)]).expect("quads");
+        assert!(matches!(unclipped[0].source, Source::Shadow { cut: None, .. }));
+        assert!(quads(&[shadow(anyrender::BoxShadowKind::Inset, 10.0)]).is_none());
     }
 
     #[test]
