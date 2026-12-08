@@ -20,6 +20,7 @@ pub use {anyrender, blitz_dom, peniko, url};
 pub mod chrome;
 pub mod damage;
 pub mod dither;
+pub mod glass;
 
 pub const LOD: f64 = 0.5;
 pub const TINY: f64 = 0.125;

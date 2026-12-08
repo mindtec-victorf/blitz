@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 anyrender = { workspace = true }
 anyrender_vello_cpu = { workspace = true, features = ["multithreading"] }
+anyrender_vello_gpu = { workspace = true }
 blitz-dom = { workspace = true }
 blitz-html = { workspace = true }
 blitz-net = { workspace = true }
@@ -23,7 +24,6 @@ tokio = { workspace = true, features = ["rt"] }
 url = { workspace = true }
 
 [dev-dependencies]
-anyrender_vello_gpu = { workspace = true }
 vello_gpu = "0.4"
 wgpu = { workspace = true }
 wgpu_context = { workspace = true }
