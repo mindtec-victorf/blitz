@@ -120,6 +120,7 @@ mod flex_padding_floor;
 mod font_load_recascade;
 mod hit_flattened_transform;
 mod inline_box_edges;
+mod line_clamp;
 mod ua_stylesheet_order;
 mod wheel_axis_lock;
 mod whitespace_modes;

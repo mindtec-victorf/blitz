@@ -1064,6 +1064,17 @@ impl LayoutPassState<'_> {
             }
         }
 
+        let clamped_line_count = self.nodes[node_id]
+            .primary_styles()
+            .and_then(|style| line_clamp_count(&style));
+        if let Some(clamp_bottom) = clamped_line_count
+            .filter(|&count| count < trailing_empty_line.unwrap_or(line_count))
+            .and_then(|count| inline_layout.layout.get(count - 1))
+            .map(|line| line.metrics().block_max_coord)
+        {
+            height = height.min(clamp_bottom);
+        }
+
         let (trim_top, trim_bottom) = if has_inline_content {
             let style = self.nodes[node_id].primary_styles();
             style.map_or((0.0, 0.0), |style| {
@@ -1487,4 +1498,12 @@ fn text_box_trim(
 
 fn f32_max(a: f32, b: f32) -> f32 {
     a.max(b)
+}
+
+/// The number of line boxes `line-clamp` (or `-webkit-line-clamp`) keeps in a block container:
+/// its line count, or `None` when it sets none.
+fn line_clamp_count(style: &style::properties::ComputedValues) -> Option<usize> {
+    let line_clamp = &style.get_box().line_clamp;
+    let lines = *line_clamp.max_lines.lines_value()?;
+    usize::try_from(lines.0).ok()
 }
