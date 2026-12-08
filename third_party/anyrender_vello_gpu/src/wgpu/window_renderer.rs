@@ -270,6 +270,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
 
             let adapter = &device_handle.adapter;
             let caps = surface.get_capabilities(adapter);
+            let copy_src = caps.usages & wgpu::TextureUsages::COPY_SRC;
             let mut alpha_modes = caps.alpha_modes;
 
             if !alpha_modes.contains(&composite_alpha_mode) {
@@ -310,7 +311,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     use wgpu::TextureUsages;
                     use wgpu_context::{AlphaConversion, TextureConfiguration};
                     TextureConfiguration {
-                        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
                         format: DEFAULT_TEXTURE_FORMAT,
                         alpha_conversion: Some(AlphaConversion::Unpremultiply),
                     }
@@ -324,7 +325,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             let render_surface = SurfaceRenderer::new(
                 surface,
                 SurfaceRendererConfiguration {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | copy_src,
                     formats: vec![DEFAULT_TEXTURE_FORMAT],
                     width,
                     height,

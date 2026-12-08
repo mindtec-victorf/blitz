@@ -295,6 +295,8 @@ pub struct QuadRenderer {
     white: wgpu::TextureView,
     images: FxHashMap<u64, (wgpu::TextureView, u64)>,
     frame: u64,
+    blur: Blur,
+    scratch: Vec<((u32, u32), wgpu::Texture, wgpu::Texture, u64)>,
 }
 
 impl QuadRenderer {
@@ -391,14 +393,20 @@ impl QuadRenderer {
             white,
             images: FxHashMap::default(),
             frame: 0,
+            blur: Blur::new(device, format),
+            scratch: Vec::new(),
         }
     }
 
     /// Draws `quads` in order into `view` (`size` pixels), which is first cleared to the premultiplied `clear` when it is
-    /// given and keeps its pixels otherwise, with
-    /// the commands recorded in `encoder`. A resource is looked up in `views` and a quad whose resource is missing is
-    /// skipped; an image is uploaded the first frame it is drawn and kept while frames keep drawing it, then dropped
-    /// after 120 frames without it.
+    /// given and keeps its pixels otherwise, with the commands recorded in `encoder`. A resource is looked up in `views`
+    /// and a quad whose resource is missing is skipped; an image is uploaded the first frame it is drawn and kept while
+    /// frames keep drawing it, then dropped after 120 frames without it. A `Source::Backdrop` quad replaces, inside its
+    /// rectangle with corners rounded by its radius, what was drawn before it by its Gaussian blur of its standard
+    /// deviation (reading 3 standard deviations around the rectangle, edge pixels repeated past `view`'s edges), followed
+    /// by its 4 x 5 color matrix on unpremultiplied colors when it has one; it draws nothing when `view`'s texture cannot
+    /// be copied from, when its standard deviation is not positive or when its rectangle is less than a pixel wide or
+    /// tall.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -411,6 +419,86 @@ impl QuadRenderer {
         views: &FxHashMap<ResourceId, wgpu::TextureView>,
     ) {
         self.frame += 1;
+        let mut clear = clear;
+        let mut start = 0;
+        for (i, q) in quads.iter().enumerate() {
+            if let Source::Backdrop { sigma, radius, matrix } = &q.source {
+                self.segment(device, queue, encoder, view, size, clear.take(), &quads[start..i], views);
+                start = i + 1;
+                self.backdrop(device, encoder, view, q.rect, *sigma, *radius, *matrix);
+            }
+        }
+        self.segment(device, queue, encoder, view, size, clear, &quads[start..], views);
+        let frame = self.frame;
+        self.images.retain(|_, (_, seen)| frame - *seen < 120);
+        self.scratch.retain(|(.., seen)| frame - *seen < 120);
+    }
+
+    /// Records into `encoder` the replacement of `rect` in `view` by its blur, as [`QuadRenderer::draw`] describes for a
+    /// `Source::Backdrop` quad, using a pair of scratch textures of the area read, kept while frames keep using that size.
+    #[allow(clippy::too_many_arguments)]
+    fn backdrop(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, rect: Rect, sigma: f32, radius: f32, matrix: Option<[f32; 20]>) {
+        let texture = view.texture();
+        if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) || sigma <= 0.0 {
+            return;
+        }
+        let full = texture.size();
+        let bounds = Rect::new(0.0, 0.0, full.width as f64, full.height as f64);
+        let r = rect.round().intersect(bounds);
+        if r.width() < 1.0 || r.height() < 1.0 {
+            return;
+        }
+        let margin = (sigma * 3.0).ceil() as f64;
+        let area = r.inflate(margin, margin).intersect(bounds);
+        let key = (area.width() as u32, area.height() as u32);
+        let frame = self.frame;
+        let at = match self.scratch.iter().position(|(k, ..)| *k == key) {
+            Some(i) => i,
+            None => {
+                let make = || {
+                    device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Backdrop"),
+                        size: wgpu::Extent3d { width: key.0, height: key.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: texture.format(),
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                };
+                self.scratch.push((key, make(), make(), frame));
+                self.scratch.len() - 1
+            }
+        };
+        self.scratch[at].3 = frame;
+        let (_, a, b, _) = &self.scratch[at];
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: area.x0 as u32, y: area.y0 as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: a, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: key.0, height: key.1, depth_or_array_layers: 1 },
+        );
+        let whole = Rect::new(0.0, 0.0, key.0 as f64, key.1 as f64);
+        let b_view = b.create_view(&Default::default());
+        self.blur.pass(device, encoder, a, &b_view, [1.0, 0.0], [0.0, 0.0], whole, sigma, None, None);
+        let clip = (r, radius);
+        self.blur.pass(device, encoder, b, view, [0.0, 1.0], [-area.x0 as f32, -area.y0 as f32], r, sigma, Some(clip), matrix);
+    }
+
+    /// Draws `quads` in order into `view` in one render pass, as [`QuadRenderer::draw`] describes for quads that are not
+    /// backdrops, clearing `view` to `clear` first when it is given.
+    #[allow(clippy::too_many_arguments)]
+    fn segment(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        clear: Option<[f64; 4]>,
+        quads: &[Quad],
+        views: &FxHashMap<ResourceId, wgpu::TextureView>,
+    ) {
         let frame = self.frame;
         let (w, h) = (size.0 as f64, size.1 as f64);
         let mut vertices: Vec<Vertex> = Vec::with_capacity(quads.len() * 6);
@@ -466,7 +554,6 @@ impl QuadRenderer {
                 _ => batches.push((tex, q.nearest, 6)),
             }
         }
-        self.images.retain(|_, (_, seen)| frame - *seen < 120);
         let buffer = (!vertices.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Quads"),
@@ -515,6 +602,129 @@ impl QuadRenderer {
             pass.draw(first..first + count, 0..1);
             first += count;
         }
+    }
+}
+
+const BLUR: &str = r"
+struct U { dir: vec2<f32>, src_off: vec2<f32>, sigma: f32, matrix: f32, radius: f32, clip: f32, rect: vec4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, r3: vec4<f32>, off: vec4<f32> };
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> u: U;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    if (u.clip > 0.5) {
+        let c = (u.rect.xy + u.rect.zw) * 0.5;
+        let q = abs(pos.xy - c) - ((u.rect.zw - u.rect.xy) * 0.5 - vec2<f32>(u.radius));
+        if (length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - u.radius > 0.0) {
+            discard;
+        }
+    }
+    let size = vec2<i32>(textureDimensions(tex));
+    let at = vec2<i32>(floor(pos.xy + u.src_off));
+    let r = i32(ceil(u.sigma * 3.0));
+    var acc = vec4<f32>(0.0);
+    var sum = 0.0;
+    for (var k = -r; k <= r; k++) {
+        let d = f32(k);
+        let w = exp(-d * d / (2.0 * u.sigma * u.sigma));
+        acc += textureLoad(tex, clamp(at + vec2<i32>(u.dir) * k, vec2<i32>(0), size - 1), 0) * w;
+        sum += w;
+    }
+    var o = acc / sum;
+    if (u.matrix > 0.5) {
+        let a = max(o.a, 1e-5);
+        let v = vec4<f32>(o.rgb / a, o.a);
+        let m = clamp(vec4<f32>(dot(u.r0, v), dot(u.r1, v), dot(u.r2, v), dot(u.r3, v)) + u.off, vec4<f32>(0.0), vec4<f32>(1.0));
+        o = vec4<f32>(m.rgb * m.a, m.a);
+    }
+    return o;
+}
+";
+
+struct Blur {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl Blur {
+    /// The one-direction Gaussian blur pipeline drawing into `format` targets without blending.
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Blur {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Backdrop blur"), source: wgpu::ShaderSource::Wgsl(BLUR.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Backdrop blur"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Backdrop blur"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Backdrop blur"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Blur { pipeline, layout }
+    }
+
+    /// Records into `encoder` a render pass drawing into `view`, inside the whole pixels of `area`, the blur of `src`
+    /// along `dir` with standard deviation `sigma`, reading `src` at the target pixel moved by `offset` (edge pixels
+    /// repeated past its edges); with `clip` (a rectangle and corner radius in `view`'s pixels), pixels outside the
+    /// rounded rectangle are left as they were; with `matrix`, the 4 x 5 color matrix is applied to the unpremultiplied
+    /// result.
+    #[allow(clippy::too_many_arguments)]
+    fn pass(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, src: &wgpu::Texture, view: &wgpu::TextureView, dir: [f32; 2], offset: [f32; 2], area: Rect, sigma: f32, clip: Option<(Rect, f32)>, matrix: Option<[f32; 20]>) {
+        let m = matrix.unwrap_or([0.0; 20]);
+        let (rect, radius) = clip.unwrap_or((Rect::ZERO, 0.0));
+        let u: [f32; 32] = [
+            dir[0], dir[1], offset[0], offset[1], sigma, matrix.is_some() as u8 as f32, radius, clip.is_some() as u8 as f32,
+            rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32,
+            m[0], m[1], m[2], m[3], m[5], m[6], m[7], m[8], m[10], m[11], m[12], m[13], m[15], m[16], m[17], m[18],
+            m[4], m[9], m[14], m[19],
+        ];
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Backdrop blur"), contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM });
+        let src_view = src.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Backdrop blur"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) }, wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }],
+        });
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Backdrop blur"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let full = view.texture().size();
+        rp.set_pipeline(&self.pipeline);
+        rp.set_bind_group(0, &group, &[]);
+        rp.set_viewport(0.0, 0.0, full.width as f32, full.height as f32, 0.0, 1.0);
+        rp.set_scissor_rect(area.x0 as u32, area.y0 as u32, area.width() as u32, area.height() as u32);
+        rp.draw(0..3, 0..1);
     }
 }
 

@@ -19,7 +19,7 @@ fn ramp() -> ImageData {
             let a = if y < 8 { 255 } else { 128 };
             let r = (255 - x * 16) * a / 255;
             let b = (x * 16) * a / 255;
-            data.extend([r as u8, 40 * a as u8 / 255, b as u8, a as u8]);
+            data.extend([r as u8, (40 * a / 255) as u8, b as u8, a as u8]);
         }
     }
     ImageData {
@@ -152,4 +152,80 @@ fn quads_match_vello() {
     eprintln!("quads vs Vello: worst channel difference {worst}, {drawn} drawn pixels");
     assert!(drawn > 2000, "the scene drew almost nothing");
     assert!(worst <= 2, "quads differ from Vello by {worst}");
+}
+
+/// Draws, into a 64 × 32 target, black over x < 32 and white over x ≥ 32, then a backdrop step over (16, 0, 48, 32)
+/// with standard deviation 3 and corner radius `radius`, and returns the target's RGBA pixels, or `None` without an
+/// adapter.
+fn backdrop(radius: f32) -> Option<Vec<u8>> {
+    use anyrender_vello_gpu::quads::{Quad, Source};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::default() },
+        flags: wgpu::InstanceFlags::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    let handle = pollster::block_on(DeviceHandle::new_from_compatible_surface(instance, None, None, None)).ok()?;
+    let (w, h) = (64u32, 32u32);
+    let target = BufferRenderer::new(
+        BufferRendererConfig { width: w, height: h, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING },
+        handle.clone(),
+        0,
+    );
+    let solid = |rect: Rect, v: f32| Quad { source: Source::Solid, nearest: false, rect, uv: Affine::IDENTITY, color: [v, v, v, 1.0] };
+    let list = vec![
+        solid(Rect::new(0.0, 0.0, 32.0, 32.0), 0.0),
+        solid(Rect::new(32.0, 0.0, 64.0, 32.0), 1.0),
+        Quad { source: Source::Backdrop { sigma: 3.0, radius, matrix: None }, nearest: false, rect: Rect::new(16.0, 0.0, 48.0, 32.0), uv: Affine::IDENTITY, color: [0.0; 4] },
+    ];
+    let mut quad_renderer = QuadRenderer::new(&handle.device, &handle.queue, wgpu::TextureFormat::Rgba8Unorm);
+    let mut encoder = handle.device.create_command_encoder(&Default::default());
+    let textures = ExternalTextures::default();
+    quad_renderer.draw(&handle.device, &handle.queue, &mut encoder, &target.target_texture_view(), (w, h), Some([0.0; 4]), &list, textures.views());
+    handle.queue.submit([encoder.finish()]);
+    let mut out = vec![0; (w * h * 4) as usize];
+    target.copy_texture_to_buffer(&mut out);
+    Some(out)
+}
+
+#[test]
+fn backdrop_blurs_what_is_under_the_clip() {
+    let Some(px) = backdrop(0.0) else {
+        eprintln!("Skipping GPU backdrop test: no adapter/device available");
+        return;
+    };
+    let at = |x: u32, y: u32| px[((y * 64 + x) * 4) as usize];
+    let sigma = 3.0f64;
+    let reach = (sigma * 3.0).ceil() as i32;
+    for x in 0..64u32 {
+        let want = if (16..48).contains(&x) {
+            let (mut acc, mut sum) = (0.0, 0.0);
+            for k in -reach..=reach {
+                let wgt = (-(k * k) as f64 / (2.0 * sigma * sigma)).exp();
+                acc += wgt * if (x as i32 + k) < 32 { 0.0 } else { 255.0 };
+                sum += wgt;
+            }
+            acc / sum
+        } else if x < 32 {
+            0.0
+        } else {
+            255.0
+        };
+        let got = at(x, 16) as f64;
+        assert!((got - want).abs() <= 2.0, "x={x}: got {got}, want {want:.1}");
+        assert_eq!(px[((16 * 64 + x) * 4 + 3) as usize], 255);
+    }
+}
+
+#[test]
+fn a_rounded_backdrop_leaves_its_corners_alone() {
+    let Some(px) = backdrop(8.0) else {
+        eprintln!("Skipping GPU backdrop test: no adapter/device available");
+        return;
+    };
+    let at = |x: u32, y: u32| px[((y * 64 + x) * 4) as usize];
+    assert_eq!(at(16, 0), 0);
+    assert_eq!(at(47, 31), 255);
+    assert!(at(31, 16) > 60 && at(31, 16) < 195, "{}", at(31, 16));
 }

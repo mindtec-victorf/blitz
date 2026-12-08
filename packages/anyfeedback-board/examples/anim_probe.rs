@@ -16,151 +16,6 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const TILE: f64 = 64.0;
 
 
-const BLUR: &str = r"
-struct U { dir: vec2<f32>, src_off: vec2<f32>, sigma: f32, matrix: f32, pad: vec2<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, r3: vec4<f32>, off: vec4<f32> };
-@group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> u: U;
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(tex));
-    let c = vec2<i32>(floor(pos.xy + u.src_off));
-    let step = max(1, i32(floor(u.sigma / u.pad.x)));
-    let r = i32(ceil(u.sigma * 3.0)) / step;
-    var acc = vec4<f32>(0.0);
-    var sum = 0.0;
-    for (var k = -r; k <= r; k++) {
-        let d = f32(k * step);
-        let w = exp(-d * d / (2.0 * u.sigma * u.sigma));
-        acc += textureLoad(tex, clamp(c + vec2<i32>(u.dir) * k * step, vec2<i32>(0), size - 1), 0) * w;
-        sum += w;
-    }
-    var o = acc / sum;
-    if (u.matrix > 0.5) {
-        let a = max(o.a, 1e-5);
-        let v = vec4<f32>(o.rgb / a, o.a);
-        let m = clamp(vec4<f32>(dot(u.r0, v), dot(u.r1, v), dot(u.r2, v), dot(u.r3, v)) + u.off, vec4<f32>(0.0), vec4<f32>(1.0));
-        o = vec4<f32>(m.rgb * m.a, m.a);
-    }
-    return o;
-}
-";
-
-struct Blur {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-}
-
-impl Blur {
-    /// Builds the two-pass Gaussian blur pipeline drawing into `FORMAT` targets.
-    fn new(device: &wgpu::Device) -> Blur {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blur"), source: wgpu::ShaderSource::Wgsl(BLUR.into()) });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("blur"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Blur { pipeline, layout }
-    }
-
-    /// Records into `encoder` the replacement of `rect` (whole pixels inside `screen`, a `FORMAT` texture that can be
-    /// copied and drawn into) by its Gaussian blur of standard deviation `sigma` pixels, reading `3 * sigma` pixels
-    /// around it (every pixel when `BLUR_DENSITY` is unset, else one pixel in `sigma / BLUR_DENSITY`, rounded down and at
-    /// least 1), followed by the 4 x 5 color `matrix` on unpremultiplied colors when given; records nothing when `rect`
-    /// or the area read is less than a pixel.
-    fn run(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, screen: &wgpu::TextureView, rect: Rect, sigma: f32, matrix: Option<[f32; 20]>) {
-        use wgpu::util::DeviceExt;
-        let full = screen.texture().size();
-        let margin = (sigma * 3.0).ceil() as f64;
-        let area = rect.inflate(margin, margin).intersect(Rect::new(0.0, 0.0, full.width as f64, full.height as f64)).round();
-        let (aw, ah) = (area.width() as u32, area.height() as u32);
-        if aw == 0 || ah == 0 || rect.width() < 1.0 || rect.height() < 1.0 {
-            return;
-        }
-        let make = || {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: aw, height: ah, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-        };
-        let (a, b) = (make(), make());
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo { texture: screen.texture(), mip_level: 0, origin: wgpu::Origin3d { x: area.x0 as u32, y: area.y0 as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyTextureInfo { texture: &a, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::Extent3d { width: aw, height: ah, depth_or_array_layers: 1 },
-        );
-        let m = matrix.unwrap_or([0.0; 20]);
-        let density: f32 = std::env::var("BLUR_DENSITY").ok().and_then(|d| d.parse().ok()).unwrap_or(1e9);
-        let mut pass = |src: &wgpu::Texture, dst: &wgpu::TextureView, dir: [f32; 2], off: [f32; 2], view: Rect, matrix: bool| {
-            let u: [f32; 28] = [
-                dir[0], dir[1], off[0], off[1], sigma, matrix as u8 as f32, density, 0.0,
-                m[0], m[1], m[2], m[3], m[5], m[6], m[7], m[8], m[10], m[11], m[12], m[13], m[15], m[16], m[17], m[18],
-                m[4], m[9], m[14], m[19],
-            ];
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM });
-            let sv = src.create_view(&Default::default());
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&sv) }, wgpu::BindGroupEntry { binding: 1, resource: buf.as_entire_binding() }],
-            });
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(&self.pipeline);
-            rp.set_bind_group(0, &group, &[]);
-            rp.set_viewport(view.x0 as f32, view.y0 as f32, view.width() as f32, view.height() as f32, 0.0, 1.0);
-            rp.set_scissor_rect(view.x0 as u32, view.y0 as u32, view.width() as u32, view.height() as u32);
-            rp.draw(0..3, 0..1);
-        };
-        pass(&a, &b.create_view(&Default::default()), [1.0, 0.0], [0.0, 0.0], Rect::new(0.0, 0.0, aw as f64, ah as f64), false);
-        let r = rect.round().intersect(area);
-        pass(&b, screen, [0.0, 1.0], [-area.x0 as f32, -area.y0 as f32], r, matrix.is_some());
-    }
-}
-
 struct NoContext;
 impl RenderContext for NoContext {}
 
@@ -393,7 +248,6 @@ fn main() {
     let mut patches = 0u32;
     let mut live_seen: HashSet<(blitz_dom::NodeId, blitz_dom::NodeId)> = HashSet::new();
     let (mut piece_rasters, mut piece_px, mut static_rasters) = (0u32, 0u64, 0u32);
-    let blur = gpu.as_ref().map(|g| Blur::new(&g.handle.device));
     let mut layers: Option<blitz_paint::UiLayers> = None;
     let mut statics: Vec<Option<(BufferRenderer, ResourceId, Rect)>> = Vec::new();
     let mut stamps: HashMap<usize, (Vec<RenderCommand>, Affine, Option<BufferRenderer>, ResourceId, Rect)> = HashMap::new();
@@ -553,7 +407,6 @@ fn main() {
             let pieces = blitz_paint::paint_pieces(base, &mut NoContext, layers.as_ref().unwrap(), 1.0, w as u32, h as u32, 0, 0, Some(seen));
             t2 = Instant::now();
             let mut list: Vec<Quad> = Vec::new();
-            let mut cuts: Vec<(usize, Rect, f32, Option<[f32; 20]>)> = Vec::new();
             let static_quad = |list: &mut Vec<Quad>, s: &Option<(BufferRenderer, ResourceId, Rect)>| {
                 if let Some((_, id, b)) = s {
                     list.push(Quad { source: Source::Resource(*id), nearest: true, rect: *b, uv: Affine::translate((-b.x0, -b.y0)), color: [1.0; 4] });
@@ -685,7 +538,7 @@ fn main() {
                     fallbacks += 1;
                 }
                 if let Some((r, sigma, matrix)) = frost {
-                    cuts.push((list.len(), r, sigma, matrix));
+                    list.push(Quad { source: Source::Backdrop { sigma, radius: 0.0, matrix }, nearest: false, rect: r, uv: Affine::IDENTITY, color: [0.0; 4] });
                 }
                 list.push(Quad { source: Source::Resource(*id), nearest: false, rect, uv: Affine::translate(corner) * place.inverse(), color: [alpha; 4] });
             }
@@ -707,13 +560,7 @@ fn main() {
             }
             let mut encoder = g.handle.device.create_command_encoder(&Default::default());
             let view = screen.as_ref().unwrap().target_texture_view();
-            let mut from = 0;
-            for &(at, r, sigma, matrix) in &cuts {
-                g.quads.draw(&g.handle.device, &g.handle.queue, &mut encoder, &view, size, (from == 0).then_some([1.0; 4]), &list[from..at], g.textures.views());
-                blur.as_ref().unwrap().run(&g.handle.device, &mut encoder, &view, r, sigma, matrix);
-                from = at;
-            }
-            g.quads.draw(&g.handle.device, &g.handle.queue, &mut encoder, &view, size, (from == 0).then_some([1.0; 4]), &list[from..], g.textures.views());
+            g.quads.draw(&g.handle.device, &g.handle.queue, &mut encoder, &view, size, Some([1.0; 4]), &list, g.textures.views());
             g.handle.queue.submit([encoder.finish()]);
             t_cpu += t2.elapsed().as_secs_f64();
             g.wait();
