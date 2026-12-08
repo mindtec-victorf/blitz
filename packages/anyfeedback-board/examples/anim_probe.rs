@@ -426,6 +426,7 @@ fn main() {
     let cache_on = atlas_on && std::env::var("CACHE").is_ok();
     let mut versions: HashMap<blitz_dom::NodeId, Vec<(Vec<RenderCommand>, Affine, Rect, Rect)>> = HashMap::new();
     let mut hits = 0u32;
+    let (mut cpu_px, mut cpu_areas, mut cpu_bakes) = (0u64, 0u64, 0u32);
     let mut resets = 0u32;
     let mut shelf = (0.0f64, 0.0f64, 0.0f64);
     let (mut frames, mut changed, mut rasters, mut fallbacks, mut relayers) = (0u32, 0u32, 0u32, 0u32, 0u32);
@@ -740,9 +741,16 @@ fn main() {
                 changed += 1;
                 match (mode.as_str(), areas) {
                     ("cpu", Some(a)) => {
-                        damage::repaint(pixels.as_mut().unwrap(), size.0, size.1, &scene, 1.0, (0, y0), &a);
+                        if std::env::var("WHY").is_ok() && frames % 30 == 0 {
+                            eprintln!("areas {:?}", a.iter().map(|r| (r.x0 as i32, r.y0 as i32, r.width() as i32, r.height() as i32)).collect::<Vec<_>>());
+                        }
+                        cpu_px += damage::repaint(pixels.as_mut().unwrap(), size.0, size.1, &scene, 1.0, (0, y0), &a);
+                        cpu_areas += a.len() as u64;
                     }
-                    ("cpu", None) => pixels = Some(bake_piece(&scene, 1.0, piece).data.data().to_vec()),
+                    ("cpu", None) => {
+                        cpu_bakes += 1;
+                        pixels = Some(bake_piece(&scene, 1.0, piece).data.data().to_vec())
+                    }
                     ("tiles", Some(a)) => {
                         let mut cells: HashSet<(i64, i64)> = HashSet::new();
                         for r in a.iter().map(|r| r.intersect(seen)).filter(|r| r.area() > 0.0) {
@@ -798,6 +806,14 @@ fn main() {
         for (name, px) in [(format!("{out}-got.png"), &got[..]), (format!("{out}-want.png"), want)] {
             image::save_buffer(&name, px, size.0, size.1, image::ColorType::Rgba8).unwrap();
         }
+    }
+    if let (Some(got), Ok(_), "cpu") = (pixels.as_ref(), std::env::var("SHOT"), mode.as_str()) {
+        let want = bake_piece(&paint_within(&mut doc, (w, h), seen), 1.0, piece);
+        let off = got.chunks(4).zip(want.data.data().chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 24)).count();
+        println!("pixels diferentes da pintura completa: {off} de {}", size.0 * size.1);
+    }
+    if mode == "cpu" {
+        println!("repintura: {} px e {:.1} áreas por quadro; faixa inteira pintada {cpu_bakes} vezes", cpu_px / frames.max(1) as u64, cpu_areas as f64 / frames.max(1) as f64);
     }
     if mode == "layers" {
         println!("recamadas por conjunto vivo novo {}, por mudança fora de camada {}; retângulos repintados {patches}; reusos do cache {hits} (atlas esvaziado {resets}x); atlas usado até y={:.0}; estáticas inteiras {static_rasters}; peças {piece_rasters} ({} px por raster, {:.2} ms por quadro)", why[0], why[1], shelf.1 + shelf.2, piece_px / piece_rasters.max(1) as u64, t_piece * 1e3 / frames.max(1) as f64);
