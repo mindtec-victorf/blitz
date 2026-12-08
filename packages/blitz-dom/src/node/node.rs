@@ -1880,12 +1880,37 @@ impl Node {
         }
     }
 
-    /// The per-line-box fragment boxes of a non-atomic inline element, in CSS pixels relative
-    /// to the border box of its inline root.
+    /// The margin, border and padding of a non-atomic inline element in CSS pixels, with
+    /// percentages resolved against the content box width of its inline root.
+    ///
+    /// Returns `None` when the element has no inline root.
+    pub fn inline_box_edges(&self) -> Option<InlineBoxEdges> {
+        use taffy::{CoreStyle as _, ResolveOrZero as _};
+        let root_layout = self.inline_root_ancestor()?.unrounded_layout();
+        let inset = root_layout.padding + root_layout.border;
+        let basis = taffy::Size {
+            width: Some(root_layout.size.width - inset.left - inset.right),
+            height: None,
+        };
+        let style = self.layout_style();
+        let resolve = crate::layout::resolve_calc_value;
+        Some(InlineBoxEdges {
+            margin: style.margin().resolve_or_zero(basis, resolve),
+            border: style.border().resolve_or_zero(basis, resolve),
+            padding: style.padding().resolve_or_zero(basis, resolve),
+        })
+    }
+
+    /// The per-line-box border boxes of a non-atomic inline element, in CSS pixels relative
+    /// to the border box of its inline root. Horizontally each box spans the element's text,
+    /// atomic inlines and inline-axis padding and border on that line. Vertically it is the
+    /// content area of the element's own text on that line (of its descendants' text when it
+    /// has none there), grown by its vertical padding and border.
     ///
     /// Returns `None` for nodes that have their own layout box.
     pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
         use parley::PositionedLayoutItem;
+        use taffy::CoreStyle as _;
 
         if !self.is_non_atomic_inline() {
             return None;
@@ -1936,45 +1961,63 @@ impl Node {
             });
         }
 
+        let is_rtl = self.layout_style().direction() == taffy::Direction::Rtl;
+        let InlineBoxEdges {
+            margin,
+            border,
+            padding,
+        } = self.inline_box_edges()?;
+
         // One rect per line box: the union of all of the target's fragments on that line
         Some(layout.lines().filter_map(move |line| {
-            let line_metrics = line.metrics();
             let mut line_rect: Option<taffy::Rect<f32>> = None;
+            let mut own_text: Option<(f32, f32)> = None;
 
             for item in line.items() {
                 match item {
                     PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
+                        let brush_id = glyph_run.style().brush.id;
+                        if !is_in_target(brush_id) {
                             continue;
                         }
                         let x0 = glyph_run.offset();
                         let x1 = x0 + glyph_run.advance();
-                        // Use the line box's block extent rather than the
-                        // run's font ascent/descent: fonts with small
-                        // typographic metrics would otherwise produce rects
-                        // that clip the rendered glyphs. This matches the
-                        // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
+                        let metrics = glyph_run.run().font_metrics();
+                        let y0 = glyph_run.baseline() - metrics.ascent;
+                        let y1 = glyph_run.baseline() + metrics.descent;
                         union(&mut line_rect, x0, y0, x1, y1);
+                        if brush_id == self.id {
+                            own_text =
+                                Some(own_text.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
+                        }
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {
-                        if !is_in_target(NodeId::from_u64(inline_box.id)) {
+                        let (owner, edge) =
+                            crate::layout::inline::split_inline_box_id(inline_box.id);
+                        if !is_in_target(owner) {
                             continue;
                         }
-                        let x0 = inline_box.x;
+                        let mut x0 = inline_box.x;
+                        let mut x1 = x0 + inline_box.width;
+                        if edge != 0 && owner == self.id {
+                            let is_start = edge == crate::layout::inline::INLINE_START_EDGE;
+                            if is_start != is_rtl {
+                                x0 += margin.left * scale;
+                            } else {
+                                x1 -= margin.right * scale;
+                            }
+                        }
                         let y0 = inline_box.y;
-                        union(
-                            &mut line_rect,
-                            x0,
-                            y0,
-                            x0 + inline_box.width,
-                            y0 + inline_box.height,
-                        );
+                        union(&mut line_rect, x0, y0, x1, y0 + inline_box.height);
                     }
                 }
             }
 
+            if let Some(rect) = &mut line_rect {
+                let (top, bottom) = own_text.unwrap_or((rect.top, rect.bottom));
+                rect.top = top - (padding.top + border.top) * scale;
+                rect.bottom = bottom + (padding.bottom + border.bottom) * scale;
+            }
             line_rect.map(|rect| taffy::Rect {
                 left: origin_x + rect.left / scale,
                 top: origin_y + rect.top / scale,
@@ -2341,4 +2384,15 @@ mod test {
             "Button should be enabled by default"
         );
     }
+}
+
+/// The resolved margin, border and padding of a non-atomic inline element, in CSS pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct InlineBoxEdges {
+    /// The margin on each side.
+    pub margin: taffy::Rect<f32>,
+    /// The border width on each side.
+    pub border: taffy::Rect<f32>,
+    /// The padding on each side.
+    pub padding: taffy::Rect<f32>,
 }

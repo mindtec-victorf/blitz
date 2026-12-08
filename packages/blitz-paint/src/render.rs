@@ -1071,6 +1071,132 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    /// Paints the box shadows, backgrounds and borders of the non-atomic inline elements inside
+    /// this inline root, outer elements first, one box per line fragment
+    /// ([`Node::inline_fragment_boxes`]). Each fragment carries the inline-start border and padding
+    /// only on the first line and the inline-end ones only on the last. With `only`, just that
+    /// element is painted.
+    fn draw_inline_decorations(
+        &self,
+        scene: &mut impl PaintScene,
+        layout: &parley::Layout<blitz_dom::node::TextBrush>,
+        only: Option<NodeId>,
+    ) {
+        let dom = self.context.dom;
+        let root_id = self.node.id;
+        let mut elements: Vec<NodeId> = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let leaf = match item {
+                    parley::PositionedLayoutItem::GlyphRun(run) => run.style().brush.id,
+                    parley::PositionedLayoutItem::InlineBox(ibox) => NodeId::from_u64(ibox.id),
+                };
+                let mut chain = Vec::new();
+                let mut current = dom.get_node(leaf).map(|node| node.id);
+                while let Some(id) = current.filter(|id| *id != root_id) {
+                    if elements.contains(&id) {
+                        break;
+                    }
+                    let node = dom.get_node(id).unwrap();
+                    if node.is_non_atomic_inline() {
+                        chain.push(id);
+                    }
+                    current = node.parent;
+                }
+                elements.extend(chain.into_iter().rev());
+            }
+        }
+
+        for id in elements {
+            if only.is_some_and(|only| only != id) {
+                continue;
+            }
+            let node = &dom.tree()[id];
+            let Some(style) = node.primary_styles() else {
+                continue;
+            };
+            let border_style = style.get_border();
+            let has_border = [
+                (
+                    border_style.border_top_width.0,
+                    border_style.border_top_style,
+                ),
+                (
+                    border_style.border_right_width.0,
+                    border_style.border_right_style,
+                ),
+                (
+                    border_style.border_bottom_width.0,
+                    border_style.border_bottom_style,
+                ),
+                (
+                    border_style.border_left_width.0,
+                    border_style.border_left_style,
+                ),
+            ]
+            .iter()
+            .any(|(width, style)| width.0 != 0 && !style.none_or_hidden());
+            let background = style.get_background();
+            let has_background = background
+                .background_color
+                .resolve_to_absolute(&style.clone_color())
+                .as_srgb_color()
+                != Color::TRANSPARENT
+                || background
+                    .background_image
+                    .0
+                    .iter()
+                    .any(|image| !matches!(image, style::values::computed::image::Image::None));
+            let has_shadow = !style.get_effects().box_shadow.0.is_empty();
+            drop(style);
+            if !(has_border || has_background || has_shadow) {
+                continue;
+            }
+            let Some(fragments) = node.inline_fragment_boxes() else {
+                continue;
+            };
+            let fragments: Vec<_> = fragments.collect();
+            let Some(edges) = node.inline_box_edges() else {
+                continue;
+            };
+            let is_rtl = node.primary_styles().is_some_and(|s| {
+                s.get_inherited_box().direction == style::computed_values::direction::T::Rtl
+            });
+            let last = fragments.len().saturating_sub(1);
+            for (index, rect) in fragments.iter().enumerate() {
+                let mut layout = taffy::Layout::new();
+                layout.size = taffy::Size {
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
+                };
+                layout.border = edges.border;
+                layout.padding = edges.padding;
+                let (start_is_left, keep_start, keep_end) = (!is_rtl, index == 0, index == last);
+                for (keep, is_left) in [(keep_start, start_is_left), (keep_end, !start_is_left)] {
+                    if !keep {
+                        if is_left {
+                            layout.border.left = 0.0;
+                            layout.padding.left = 0.0;
+                        } else {
+                            layout.border.right = 0.0;
+                            layout.padding.right = 0.0;
+                        }
+                    }
+                }
+                let transform = self.transform
+                    * Affine::translate((
+                        rect.left as f64 * self.scale,
+                        rect.top as f64 * self.scale,
+                    ));
+                let cx = self.context.element_cx(node, layout, transform, None);
+                cx.draw_outset_box_shadow(scene);
+                cx.draw_background(scene);
+                cx.draw_inset_box_shadow(scene);
+                cx.draw_border(scene);
+            }
+        }
+    }
+
     fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
@@ -1092,8 +1218,10 @@ impl ElementCx<'_, '_> {
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
             match self.context.only {
-                None => crate::text::draw_inline_backgrounds(scene, text_layout.layout.lines(), self.context.dom, transform, self.node.id, None),
-                Some((target, PaintPart::Box)) => crate::text::draw_inline_backgrounds(scene, text_layout.layout.lines(), self.context.dom, transform, self.node.id, Some(target)),
+                None => self.draw_inline_decorations(scene, &text_layout.layout, None),
+                Some((target, PaintPart::Box)) => {
+                    self.draw_inline_decorations(scene, &text_layout.layout, Some(target))
+                }
                 Some(_) => {}
             }
 

@@ -348,6 +348,33 @@ impl LayoutPassState<'_> {
         StyleFlags::empty()
     }
 
+    /// The margin, border and padding of one inline side of the non-atomic inline element
+    /// `node_id`: its inline-start side when `is_start`, else its inline-end side. Percentages
+    /// resolve against `parent_size`.
+    fn inline_edge_width(
+        &self,
+        node_id: NodeId,
+        is_start: bool,
+        parent_size: Size<Option<f32>>,
+    ) -> f32 {
+        let style = self.child_layout_style(&self.nodes[node_id]);
+        let margin = style
+            .margin()
+            .resolve_or_zero(parent_size, resolve_calc_value);
+        let border = style
+            .border()
+            .resolve_or_zero(parent_size, resolve_calc_value);
+        let padding = style
+            .padding()
+            .resolve_or_zero(parent_size, resolve_calc_value);
+        let is_left = is_start != (style.direction() == Direction::Rtl);
+        if is_left {
+            margin.left + border.left + padding.left
+        } else {
+            margin.right + border.right + padding.right
+        }
+    }
+
     fn compute_inline_layout_inner(
         &mut self,
         node_id: NodeId,
@@ -522,6 +549,13 @@ impl LayoutPassState<'_> {
         let inline_box_count = inline_layout.layout.inline_boxes().len();
         for index in 0..inline_box_count {
             inline_layout.layout.edit_inline_box(index, |ibox| {
+                let (owner, edge) = super::split_inline_box_id(ibox.id);
+                if edge != 0 {
+                    let is_start = edge == super::INLINE_START_EDGE;
+                    ibox.width =
+                        self.inline_edge_width(owner, is_start, inputs.parent_size) * scale;
+                    return;
+                }
                 let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
                 let margin = style
                     .margin()
@@ -1102,6 +1136,9 @@ impl LayoutPassState<'_> {
         for line in lines.into_iter().flatten() {
             for item in line.items() {
                 if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
+                    if super::split_inline_box_id(ibox.id).1 != 0 {
+                        continue;
+                    }
                     let node = &self.nodes[NodeId::from_u64(ibox.id)];
                     let style = self.child_layout_style(node);
                     let padding = style

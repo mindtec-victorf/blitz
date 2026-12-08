@@ -292,6 +292,18 @@ pub(crate) fn build_inline_layout_into(
                                 index: style_index,
                                 parent: Some(parent_span.index),
                             };
+                            let (has_start_edge, has_end_edge) = node
+                                .primary_styles()
+                                .map_or((false, false), |s| has_inline_edges(&s));
+                            if has_start_edge {
+                                push_inline_edge(
+                                    builder,
+                                    collapser,
+                                    style_index,
+                                    node_id,
+                                    INLINE_START_EDGE,
+                                );
+                            }
 
                             if let Some(before_id) = node.before() {
                                 build_inline_layout_recursive(
@@ -331,6 +343,15 @@ pub(crate) fn build_inline_layout_into(
                                     child_span,
                                     &text_transform,
                                     white_space,
+                                );
+                            }
+                            if has_end_edge {
+                                push_inline_edge(
+                                    builder,
+                                    collapser,
+                                    style_index,
+                                    node_id,
+                                    INLINE_END_EDGE,
                                 );
                             }
                         }
@@ -424,4 +445,68 @@ fn white_space(style: Option<&style::properties::ComputedValues>) -> WhiteSpace 
         },
         wrap: style.clone_text_wrap_mode() == stylo_to_parley::stylo::TextWrapMode::Wrap,
     }
+}
+
+/// Flag set on the id of the zero-height inline box placed before the content of a non-atomic
+/// inline element. Its width is the element's inline-start margin, border and padding.
+pub(crate) const INLINE_START_EDGE: u64 = 1 << 63;
+
+/// Flag set on the id of the zero-height inline box placed after the content of a non-atomic
+/// inline element. Its width is the element's inline-end margin, border and padding.
+pub(crate) const INLINE_END_EDGE: u64 = 1 << 62;
+
+/// Splits a Parley inline box id into the node it belongs to and its edge flag:
+/// [`INLINE_START_EDGE`], [`INLINE_END_EDGE`] or `0` for an atomic inline box.
+pub(crate) fn split_inline_box_id(id: u64) -> (NodeId, u64) {
+    let edge_bits = INLINE_START_EDGE | INLINE_END_EDGE;
+    (NodeId::from_u64(id & !edge_bits), id & edge_bits)
+}
+
+/// Returns whether the inline-start and the inline-end side of an element have any margin,
+/// visible border or padding that is not definitely zero.
+fn has_inline_edges(style: &style::properties::ComputedValues) -> (bool, bool) {
+    use style::Zero as _;
+    use style::values::generics::length::GenericMargin;
+    let padding = style.get_padding();
+    let margin = style.get_margin();
+    let border = style.get_border();
+    let margin_is_set = |margin: &style::values::computed::Margin| match margin {
+        GenericMargin::LengthPercentage(length) => !length.is_zero(),
+        GenericMargin::Auto => false,
+        _ => true,
+    };
+    let left = !padding.padding_left.0.is_zero()
+        || margin_is_set(&margin.margin_left)
+        || (border.border_left_width.0 != app_units::Au(0)
+            && !border.border_left_style.none_or_hidden());
+    let right = !padding.padding_right.0.is_zero()
+        || margin_is_set(&margin.margin_right)
+        || (border.border_right_width.0 != app_units::Au(0)
+            && !border.border_right_style.none_or_hidden());
+    let rtl = style.get_inherited_box().direction == style::computed_values::direction::T::Rtl;
+    if rtl { (right, left) } else { (left, right) }
+}
+
+/// Pushes the zero-size inline box that reserves one inline edge of `node_id`, with `edge` set in
+/// its id. Layout gives it its width.
+fn push_inline_edge(
+    builder: &mut StyleRunBuilder<TextBrush>,
+    collapser: &mut WhiteSpaceCollapser<NodeId>,
+    style_index: u16,
+    node_id: NodeId,
+    edge: u64,
+) {
+    collapser.push_inline_box(
+        builder,
+        style_index,
+        node_id,
+        InlineBox {
+            id: node_id.as_u64() | edge,
+            index: 0,
+            width: 0.0,
+            height: 0.0,
+            baseline: None,
+            vertical_align: Default::default(),
+        },
+    );
 }
