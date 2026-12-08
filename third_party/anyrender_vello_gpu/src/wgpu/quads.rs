@@ -358,7 +358,7 @@ pub struct QuadRenderer {
     images: FxHashMap<u64, (wgpu::TextureView, u64)>,
     frame: u64,
     blur: Blur,
-    scratch: Vec<((u32, u32), wgpu::Texture, wgpu::Texture, u64)>,
+    scratch: Vec<Scratch>,
 }
 
 impl QuadRenderer {
@@ -491,13 +491,17 @@ impl QuadRenderer {
             }
         }
         self.segment(device, queue, encoder, view, size, clear, &quads[start..], views);
+        self.blur.flush(queue);
         let frame = self.frame;
         self.images.retain(|_, (_, seen)| frame - *seen < 120);
-        self.scratch.retain(|(.., seen)| frame - *seen < 120);
+        self.scratch.retain(|s| frame - s.seen < 120);
     }
 
     /// Records into `encoder` the replacement of `rect` in `view` by its blur, as [`QuadRenderer::draw`] describes for a
-    /// `Source::Backdrop` quad, using a pair of scratch textures of the area read, kept while frames keep using that size.
+    /// `Source::Backdrop` quad. The area read (`rect` grown by three standard deviations) is copied into a scratch
+    /// texture, halved with a 2 x 2 box filter while the standard deviation left is above 3 (at most 16 times smaller),
+    /// blurred there in two separable passes and drawn back with bilinear sampling. Scratch textures come in pairs per
+    /// size and are kept while frames keep using that size.
     #[allow(clippy::too_many_arguments)]
     fn backdrop(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, rect: Rect, sigma: f32, radius: f32, matrix: Option<[f32; 20]>) {
         let texture = view.texture();
@@ -512,39 +516,66 @@ impl QuadRenderer {
         }
         let margin = (sigma * 3.0).ceil() as f64;
         let area = r.inflate(margin, margin).intersect(bounds);
-        let key = (area.width() as u32, area.height() as u32);
+        let mut keys = vec![(area.width() as u32, area.height() as u32)];
+        let mut f = 1u32;
+        while sigma / f as f32 > 3.0 && f < 16 {
+            let (w, h) = *keys.last().unwrap();
+            keys.push((w.div_ceil(2), h.div_ceil(2)));
+            f *= 2;
+        }
+        let levels: Vec<usize> = keys.iter().map(|&k| self.scratch_pair(device, texture.format(), k)).collect();
+        let level = |i: usize| &self.scratch[levels[i]];
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: area.x0 as u32, y: area.y0 as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: &level(0).a.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: keys[0].0, height: keys[0].1, depth_or_array_layers: 1 },
+        );
+        let whole = |i: usize| Rect::new(0.0, 0.0, keys[i].0 as f64, keys[i].1 as f64);
+        for i in 1..keys.len() {
+            self.blur.pass(encoder, &level(i - 1).a.group, &level(i).a.view, [0.0; 2], [0.0; 2], whole(i), 0.0, None, None, Some(2.0));
+        }
+        let last = level(keys.len() - 1);
+        let (a, b, whole) = (&last.a, &last.b, whole(keys.len() - 1));
+        let s = sigma / f as f32;
+        let origin = [-area.x0 as f32, -area.y0 as f32];
+        let clip = Some((r, radius));
+        self.blur.pass(encoder, &a.group, &b.view, [1.0, 0.0], [0.0; 2], whole, s, None, None, None);
+        if f == 1 {
+            self.blur.pass(encoder, &b.group, view, [0.0, 1.0], origin, r, s, clip, matrix, None);
+        } else {
+            self.blur.pass(encoder, &b.group, &a.view, [0.0, 1.0], [0.0; 2], whole, s, None, None, None);
+            self.blur.pass(encoder, &a.group, view, [0.0; 2], origin, r, 0.0, clip, matrix, Some(1.0 / f as f32));
+        }
+    }
+
+    /// The index in `scratch` of the pair of `format` textures of `size`, each with its view and blur bind group, created
+    /// when missing, marked used this frame.
+    fn scratch_pair(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> usize {
         let frame = self.frame;
-        let at = match self.scratch.iter().position(|(k, ..)| *k == key) {
+        let at = match self.scratch.iter().position(|s| s.size == size) {
             Some(i) => i,
             None => {
                 let make = || {
-                    device.create_texture(&wgpu::TextureDescriptor {
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("Backdrop"),
-                        size: wgpu::Extent3d { width: key.0, height: key.1, depth_or_array_layers: 1 },
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
-                        format: texture.format(),
+                        format,
                         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
-                    })
+                    });
+                    let view = texture.create_view(&Default::default());
+                    let group = self.blur.group(device, &view);
+                    Side { texture, view, group }
                 };
-                self.scratch.push((key, make(), make(), frame));
+                self.scratch.push(Scratch { size, a: make(), b: make(), seen: frame });
                 self.scratch.len() - 1
             }
         };
-        self.scratch[at].3 = frame;
-        let (_, a, b, _) = &self.scratch[at];
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: area.x0 as u32, y: area.y0 as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyTextureInfo { texture: a, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::Extent3d { width: key.0, height: key.1, depth_or_array_layers: 1 },
-        );
-        let whole = Rect::new(0.0, 0.0, key.0 as f64, key.1 as f64);
-        let b_view = b.create_view(&Default::default());
-        self.blur.pass(device, encoder, a, &b_view, [1.0, 0.0], [0.0, 0.0], whole, sigma, None, None);
-        let clip = (r, radius);
-        self.blur.pass(device, encoder, b, view, [0.0, 1.0], [-area.x0 as f32, -area.y0 as f32], r, sigma, Some(clip), matrix);
+        self.scratch[at].seen = frame;
+        at
     }
 
     /// Draws `quads` in order into `view` in one render pass, as [`QuadRenderer::draw`] describes for quads that are not
@@ -668,9 +699,10 @@ impl QuadRenderer {
 }
 
 const BLUR: &str = r"
-struct U { dir: vec2<f32>, src_off: vec2<f32>, sigma: f32, matrix: f32, radius: f32, clip: f32, rect: vec4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, r3: vec4<f32>, off: vec4<f32> };
+struct U { dir: vec2<f32>, src_off: vec2<f32>, sigma: f32, matrix: f32, radius: f32, clip: f32, rect: vec4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, r3: vec4<f32>, off: vec4<f32>, mode: vec4<f32> };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> u: U;
+@group(0) @binding(2) var smp: sampler;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
@@ -684,17 +716,26 @@ struct U { dir: vec2<f32>, src_off: vec2<f32>, sigma: f32, matrix: f32, radius: 
         }
     }
     let size = vec2<i32>(textureDimensions(tex));
-    let at = vec2<i32>(floor(pos.xy + u.src_off));
-    let r = i32(ceil(u.sigma * 3.0));
-    var acc = vec4<f32>(0.0);
-    var sum = 0.0;
-    for (var k = -r; k <= r; k++) {
-        let d = f32(k);
-        let w = exp(-d * d / (2.0 * u.sigma * u.sigma));
-        acc += textureLoad(tex, clamp(at + vec2<i32>(u.dir) * k, vec2<i32>(0), size - 1), 0) * w;
-        sum += w;
+    var o: vec4<f32>;
+    if (u.mode.x > 0.5) {
+        o = textureSampleLevel(tex, smp, (pos.xy + u.src_off) * u.mode.y / vec2<f32>(size), 0.0);
+    } else {
+        let at = vec2<i32>(floor(pos.xy + u.src_off));
+        let step = vec2<i32>(u.dir);
+        let r = i32(ceil(u.sigma * 3.0));
+        var acc = textureLoad(tex, clamp(at, vec2<i32>(0), size - 1), 0);
+        var sum = 1.0;
+        var w = 1.0;
+        var g = exp(-0.5 / (u.sigma * u.sigma));
+        let g2 = g * g;
+        for (var k = 1; k <= r; k++) {
+            w *= g;
+            g *= g2;
+            acc += (textureLoad(tex, clamp(at + step * k, vec2<i32>(0), size - 1), 0) + textureLoad(tex, clamp(at - step * k, vec2<i32>(0), size - 1), 0)) * w;
+            sum += 2.0 * w;
+        }
+        o = acc / sum;
     }
-    var o = acc / sum;
     if (u.matrix > 0.5) {
         let a = max(o.a, 1e-5);
         let v = vec4<f32>(o.rgb / a, o.a);
@@ -705,10 +746,31 @@ struct U { dir: vec2<f32>, src_off: vec2<f32>, sigma: f32, matrix: f32, radius: 
 }
 ";
 
+struct Side {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
+struct Scratch {
+    size: (u32, u32),
+    a: Side,
+    b: Side,
+    seen: u64,
+}
+
 struct Blur {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniforms: wgpu::Buffer,
+    slot: std::cell::Cell<u64>,
+    pending: std::cell::RefCell<Vec<(u64, [f32; 36])>>,
 }
+
+const BLUR_SLOTS: u64 = 1024;
+const BLUR_SLOT: u64 = 256;
+const BLUR_UNIFORM: u64 = 36 * 4;
 
 impl Blur {
     /// The one-direction Gaussian blur pipeline drawing into `format` targets without blending.
@@ -720,13 +782,19 @@ impl Blur {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(BLUR_UNIFORM) },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -748,31 +816,69 @@ impl Blur {
             multiview_mask: None,
             cache: None,
         });
-        Blur { pipeline, layout }
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Backdrop resample"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Backdrop blur"),
+            size: BLUR_SLOTS * BLUR_SLOT,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Blur { pipeline, layout, sampler, uniforms, slot: std::cell::Cell::new(0), pending: Default::default() }
     }
 
-    /// Records into `encoder` a render pass drawing into `view`, inside the whole pixels of `area`, the blur of `src`
-    /// along `dir` with standard deviation `sigma`, reading `src` at the target pixel moved by `offset` (edge pixels
-    /// repeated past its edges); with `clip` (a rectangle and corner radius in `view`'s pixels), pixels outside the
-    /// rounded rectangle are left as they were; with `matrix`, the 4 x 5 color matrix is applied to the unpremultiplied
-    /// result.
+    /// Writes through `queue` the uniforms of the passes recorded since the last flush, in one write per run of
+    /// consecutive slots.
+    fn flush(&self, queue: &wgpu::Queue) {
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        for run in pending.chunk_by(|a, b| b.0 == a.0 + BLUR_SLOT) {
+            let mut bytes = vec![0u8; run.len() * BLUR_SLOT as usize];
+            for (k, (_, u)) in run.iter().enumerate() {
+                let at = k * BLUR_SLOT as usize;
+                bytes[at..at + BLUR_UNIFORM as usize].copy_from_slice(bytemuck::cast_slice(u));
+            }
+            queue.write_buffer(&self.uniforms, run[0].0, &bytes);
+        }
+    }
+
+    /// The bind group reading `view` in the blur passes, with the uniform slot chosen by each pass's dynamic offset.
+    fn group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Backdrop blur"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.uniforms, offset: 0, size: wgpu::BufferSize::new(BLUR_UNIFORM) }) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+
+    /// Records into `encoder` a render pass drawing into `view`, inside the whole pixels of `area`, the blur of the
+    /// texture `src` (a bind group from [`Blur::group`]) reads along `dir` with standard deviation `sigma`, reading it
+    /// at the target pixel moved by `offset` (edge pixels repeated past its edges); with `resample` set to a factor, the
+    /// bilinear sample of it at the target pixel moved by `offset` and multiplied by that factor instead. With `clip` (a
+    /// rectangle and corner radius in `view`'s pixels), pixels outside the rounded rectangle are left as they were; with
+    /// `matrix`, the 4 x 5 color matrix is applied to the unpremultiplied result. The pass's parameters take the next of
+    /// `BLUR_SLOTS` uniform slots, written by the next [`Blur::flush`].
     #[allow(clippy::too_many_arguments)]
-    fn pass(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, src: &wgpu::Texture, view: &wgpu::TextureView, dir: [f32; 2], offset: [f32; 2], area: Rect, sigma: f32, clip: Option<(Rect, f32)>, matrix: Option<[f32; 20]>) {
+    fn pass(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::BindGroup, view: &wgpu::TextureView, dir: [f32; 2], offset: [f32; 2], area: Rect, sigma: f32, clip: Option<(Rect, f32)>, matrix: Option<[f32; 20]>, resample: Option<f32>) {
         let m = matrix.unwrap_or([0.0; 20]);
         let (rect, radius) = clip.unwrap_or((Rect::ZERO, 0.0));
-        let u: [f32; 32] = [
+        let u: [f32; 36] = [
             dir[0], dir[1], offset[0], offset[1], sigma, matrix.is_some() as u8 as f32, radius, clip.is_some() as u8 as f32,
             rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32,
             m[0], m[1], m[2], m[3], m[5], m[6], m[7], m[8], m[10], m[11], m[12], m[13], m[15], m[16], m[17], m[18],
             m[4], m[9], m[14], m[19],
+            resample.is_some() as u8 as f32, resample.unwrap_or(1.0), 0.0, 0.0,
         ];
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Backdrop blur"), contents: bytemuck::cast_slice(&u), usage: wgpu::BufferUsages::UNIFORM });
-        let src_view = src.create_view(&Default::default());
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Backdrop blur"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) }, wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }],
-        });
+        let slot = self.slot.get() % BLUR_SLOTS * BLUR_SLOT;
+        self.slot.set(self.slot.get() + 1);
+        self.pending.borrow_mut().push((slot, u));
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Backdrop blur"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -783,7 +889,7 @@ impl Blur {
         });
         let full = view.texture().size();
         rp.set_pipeline(&self.pipeline);
-        rp.set_bind_group(0, &group, &[]);
+        rp.set_bind_group(0, src, &[slot as u32]);
         rp.set_viewport(0.0, 0.0, full.width as f32, full.height as f32, 0.0, 1.0);
         rp.set_scissor_rect(area.x0 as u32, area.y0 as u32, area.width() as u32, area.height() as u32);
         rp.draw(0..3, 0..1);

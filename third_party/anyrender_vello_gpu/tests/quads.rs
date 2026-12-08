@@ -158,6 +158,10 @@ fn quads_match_vello() {
 /// with standard deviation 3 and corner radius `radius`, and returns the target's RGBA pixels, or `None` without an
 /// adapter.
 fn backdrop(radius: f32) -> Option<Vec<u8>> {
+    backdrop_at(radius, 3.0, 64)
+}
+
+fn backdrop_at(radius: f32, sigma: f32, w: u32) -> Option<Vec<u8>> {
     use anyrender_vello_gpu::quads::{Quad, Source};
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::default() },
@@ -167,7 +171,8 @@ fn backdrop(radius: f32) -> Option<Vec<u8>> {
         display: None,
     });
     let handle = pollster::block_on(DeviceHandle::new_from_compatible_surface(instance, None, None, None)).ok()?;
-    let (w, h) = (64u32, 32u32);
+    let h = 32u32;
+    let (half, quarter) = (w as f64 / 2.0, w as f64 / 4.0);
     let target = BufferRenderer::new(
         BufferRendererConfig { width: w, height: h, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING },
         handle.clone(),
@@ -175,9 +180,9 @@ fn backdrop(radius: f32) -> Option<Vec<u8>> {
     );
     let solid = |rect: Rect, v: f32| Quad { source: Source::Solid, nearest: false, rect, uv: Affine::IDENTITY, color: [v, v, v, 1.0] };
     let list = vec![
-        solid(Rect::new(0.0, 0.0, 32.0, 32.0), 0.0),
-        solid(Rect::new(32.0, 0.0, 64.0, 32.0), 1.0),
-        Quad { source: Source::Backdrop { sigma: 3.0, radius, matrix: None }, nearest: false, rect: Rect::new(16.0, 0.0, 48.0, 32.0), uv: Affine::IDENTITY, color: [0.0; 4] },
+        solid(Rect::new(0.0, 0.0, half, 32.0), 0.0),
+        solid(Rect::new(half, 0.0, w as f64, 32.0), 1.0),
+        Quad { source: Source::Backdrop { sigma, radius, matrix: None }, nearest: false, rect: Rect::new(quarter, 0.0, half + quarter, 32.0), uv: Affine::IDENTITY, color: [0.0; 4] },
     ];
     let mut quad_renderer = QuadRenderer::new(&handle.device, &handle.queue, wgpu::TextureFormat::Rgba8Unorm);
     let mut encoder = handle.device.create_command_encoder(&Default::default());
@@ -228,4 +233,27 @@ fn a_rounded_backdrop_leaves_its_corners_alone() {
     assert_eq!(at(16, 0), 0);
     assert_eq!(at(47, 31), 255);
     assert!(at(31, 16) > 60 && at(31, 16) < 195, "{}", at(31, 16));
+}
+
+#[test]
+fn a_wide_backdrop_matches_the_gaussian() {
+    let (w, sigma) = (256u32, 12.0f64);
+    let Some(px) = backdrop_at(0.0, sigma as f32, w) else {
+        eprintln!("Skipping GPU backdrop test: no adapter/device available");
+        return;
+    };
+    let reach = (sigma * 3.0).ceil() as i32;
+    for x in 64..192u32 {
+        let (mut acc, mut sum) = (0.0, 0.0);
+        for k in -reach..=reach {
+            let wgt = (-(k * k) as f64 / (2.0 * sigma * sigma)).exp();
+            acc += wgt * if (x as i32 + k) < 128 { 0.0 } else { 255.0 };
+            sum += wgt;
+        }
+        let want = acc / sum;
+        for y in [0u32, 16, 31] {
+            let got = px[((y * w + x) * 4) as usize] as f64;
+            assert!((got - want).abs() <= 4.0, "x={x} y={y}: got {got}, want {want:.1}");
+        }
+    }
 }
