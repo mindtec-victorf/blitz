@@ -657,9 +657,9 @@ impl VelloGpuWindowRenderer {
 
     /// Draws `parts` ([`super::quads::cut`]) into the window (`size` pixels) with Vello and presents it: the first over the
     /// base color, each next one over what is drawn, and between parts `i` and `i + 1` the blur of `glasses[i]` as the
-    /// quad renderer draws a `Source::Backdrop` quad ([`super::quads::backdrop_quad`]). Does nothing while the renderer is
+    /// quad renderer draws a `Source::Backdrop` quad ([`super::quads::backdrop_quad`]), cut to the glass's `within` box. Does nothing while the renderer is
     /// not active, and skips the frame when the window has no texture to draw on.
-    fn render_parts(&mut self, parts: &[Vec<RenderCommand>], glasses: &[anyrender::recording::LayerCommand], size: (u32, u32)) {
+    fn render_parts(&mut self, parts: &[Vec<RenderCommand>], glasses: &[super::quads::Cut], size: (u32, u32)) {
         let RenderState::Active(state) = &mut self.render_state else {
             return;
         };
@@ -673,9 +673,17 @@ impl VelloGpuWindowRenderer {
             let scene = anyrender::Scene { commands: part.clone(), ..anyrender::Scene::new() };
             let (color, init) = if i == 0 { (base, TargetInit::Clear(ClearSettings::default())) } else { (Color::TRANSPARENT, TargetInit::SrcOver) };
             self.render_to_view(&view, color, init, |painter| scene.replay(painter, kurbo::Affine::IDENTITY));
-            let Some(quad) = glasses.get(i).and_then(super::quads::backdrop_quad) else {
+            let Some(quad) = glasses.get(i).and_then(|g| Some((super::quads::backdrop_quad(&g.layer)?, g.within))).map(|(mut q, within)| {
+                if let Some(r) = within {
+                    q.rect = q.rect.intersect(r);
+                }
+                q
+            }) else {
                 continue;
             };
+            if quad.rect.width() <= 0.0 || quad.rect.height() <= 0.0 {
+                continue;
+            }
             let RenderState::Active(state) = &mut self.render_state else {
                 return;
             };

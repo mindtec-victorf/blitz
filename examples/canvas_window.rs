@@ -193,7 +193,9 @@ impl Canvas {
         let secs = self.started.elapsed().as_secs_f64();
         let (engine, origins, pins, edges, edge_labels, decisions, labels, dither) =
             (&mut self.engine, &self.origins, &self.pins, &self.edges, &self.edge_labels, &self.decisions, &self.labels, &self.dither);
-        self.renderer.render(|p| {
+        let mut frame = Scene::new();
+        {
+            let p = &mut frame;
             drawn = engine.paint(p, cam, w, h);
             if let Some((dither, n)) = dither {
                 let rects: Vec<Rect> = origins.iter().map(|&(x, y)| Rect::new(x, y, x + FW, y + fh())).collect();
@@ -213,7 +215,9 @@ impl Canvas {
                     anyrender::AntiAliasing::Enabled,
                 );
             }
-        });
+        }
+        let base = Scene::new();
+        self.renderer.render_retained(&[&base], false, &[(&frame, 0, false)]);
         if self.loaded < self.engine.len() && self.engine.loaded() == self.engine.len() {
             println!("telas carregadas: {} em {:.0} ms", self.engine.len(), self.started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -389,8 +393,9 @@ impl ApplicationHandler for Canvas {
     }
 }
 
-/// Runs `canvas_window <file.html>...`: opens a window at once showing all screens on a board drawn by Vello on
-/// the GPU straight to the window surface, while spare CPU cores load the screens nearest the view first (see
+/// Runs `canvas_window <file.html>...`: opens a window at once showing all screens on a board recorded each frame and
+/// drawn on the GPU as the app draws its canvas widget (`render_retained`: quads when the frame allows, else Vello, with
+/// glass blurred in both), while spare CPU cores load the screens nearest the view first (see
 /// [`spawn_loaders`]): a screen not loaded yet shows as a white page, and `telas carregadas` is printed with the
 /// time once all are in. Loaded screens are drawn as [`Engine::paint`] draws them: at or below `TINY` all at once as the
 /// board's mosaic tiles, rebuilt at most every `MOSAIC_EVERY` while screens load or move; up to 100% as the bands of

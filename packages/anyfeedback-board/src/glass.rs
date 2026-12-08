@@ -1,17 +1,16 @@
 use anyrender::Scene;
-use anyrender::recording::LayerCommand;
 #[cfg(test)]
-use anyrender::recording::RenderCommand;
+use anyrender::recording::{LayerCommand, RenderCommand};
 
 pub struct Split {
     pub sheets: Vec<Scene>,
-    pub glasses: Vec<LayerCommand>,
+    pub glasses: Vec<anyrender_vello_gpu::quads::Cut>,
 }
 
 /// Cuts `scene` at its glasses as [`anyrender_vello_gpu::quads::cut`] cuts its commands (every `PushLayer` whose
 /// backdrop filter is a blur the GPU compositor draws): `sheets[0]` paints what comes before the first glass and
 /// `sheets[i]` the glass `i - 1` and what follows it up to the next glass, each a scene with `scene`'s tolerance, and
-/// `glasses[i]` is the cut layer as recorded. A scene without a glass is one sheet equal to it.
+/// `glasses[i]` is the cut layer as recorded with the box of the clips open around it. A scene without a glass is one sheet equal to it.
 pub fn split(scene: &Scene) -> Split {
     let (parts, glasses) = anyrender_vello_gpu::quads::cut(&scene.commands);
     let sheets = parts.into_iter().map(|commands| Scene { commands, tolerance: scene.tolerance }).collect();
@@ -62,7 +61,8 @@ mod tests {
         s.pop_layer();
         let cut = split(&s);
         assert_eq!(cut.glasses.len(), 1);
-        assert!(cut.glasses[0].backdrop_filter.is_some());
+        assert!(cut.glasses[0].layer.backdrop_filter.is_some());
+        assert_eq!(cut.glasses[0].within, Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
         let kinds = |sc: &Scene| sc.commands.iter().map(|c| match c {
             RenderCommand::PushClipLayer(_) => "clip",
             RenderCommand::PushLayer(l) if l.backdrop_filter.is_some() => "glass",

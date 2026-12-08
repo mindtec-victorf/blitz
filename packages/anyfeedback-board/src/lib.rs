@@ -458,7 +458,7 @@ pub fn baked_scene(scene: Scene, size: (f64, f64), animated: bool) -> Baked {
 
 pub struct Frame {
     pub sheets: Vec<Option<(ImageData, (u32, u32))>>,
-    pub glasses: Vec<anyrender::recording::LayerCommand>,
+    pub glasses: Vec<anyrender_vello_gpu::quads::Cut>,
     pub scale: f64,
     pub at: (u32, u32),
     pub size: (u32, u32),
@@ -801,7 +801,7 @@ pub fn visible(rects: &[Rect], cam: (f64, f64, f64), view_w: f64, view_h: f64) -
 pub enum Tex<'a> {
     Image(&'a ImageData),
     Solid(Color, (u32, u32)),
-    Glass(&'a anyrender::recording::LayerCommand, (u32, u32)),
+    Glass(&'a anyrender_vello_gpu::quads::Cut, (u32, u32)),
 }
 
 /// A piece of a screen's texture to draw: what covers it, the scale the texture was rasterized at and the pixel of the
@@ -813,7 +813,7 @@ pub type Piece<'a> = (Tex<'a>, f64, (u32, u32));
 /// display list `scene(k)` returns, else, for a screen not loaded yet, as a white page. A piece is an image of texture
 /// pixels (`Tex::Image`), a solid color over (width, height) texture pixels (`Tex::Solid`), or a glass (`Tex::Glass`):
 /// its layer, recorded in the page's CSS px, opened with its backdrop filter and closed at once under the screen's
-/// placement, inside a clip of the piece's (width, height) texture pixels. Returns how many screens were drawn.
+/// placement, inside a clip of the piece's (width, height) texture pixels and a clip of the glass's `within` box. Returns how many screens were drawn.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_board<'a, I: IntoIterator<Item = Piece<'a>>>(
     painter: &mut impl PaintScene,
@@ -851,9 +851,17 @@ pub fn draw_board<'a, I: IntoIterator<Item = Piece<'a>>>(
                     anyrender::AntiAliasing::Enabled,
                 ),
                 Tex::Glass(l, (w, h)) => {
+                    let page = at * Affine::scale(zoom);
                     painter.push_clip_layer(Fill::NonZero, place, &Rect::new(0.0, 0.0, w as f64, h as f64));
-                    painter.push_layer(l.fill, l.blend, l.alpha, at * Affine::scale(zoom) * l.transform, &l.clip, None, l.backdrop_filter.clone());
+                    if let Some(r) = l.within {
+                        painter.push_clip_layer(Fill::NonZero, page, &r);
+                    }
+                    let g = &l.layer;
+                    painter.push_layer(g.fill, g.blend, g.alpha, page * g.transform, &g.clip, None, g.backdrop_filter.clone());
                     painter.pop_layer();
+                    if l.within.is_some() {
+                        painter.pop_layer();
+                    }
                     painter.pop_layer();
                 }
             }
@@ -1626,7 +1634,7 @@ mod tests {
     fn draw_board_puts_the_glass_between_the_sheets() {
         use anyrender::recording::RenderCommand as C;
         let img = rgba(vec![255; 4 * 4 * 4], 4, 4);
-        let glass = glass_cmd(Rect::new(10.0, 10.0, 60.0, 40.0));
+        let glass = anyrender_vello_gpu::quads::Cut { layer: glass_cmd(Rect::new(10.0, 10.0, 60.0, 40.0)), within: None };
         let pieces = vec![
             (Tex::Image(&img), 1.0, (0, 0)),
             (Tex::Glass(&glass, (200, 100)), 1.0, (0, 0)),

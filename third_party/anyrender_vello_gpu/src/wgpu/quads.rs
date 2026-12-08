@@ -120,30 +120,48 @@ pub fn backdrop_quad(l: &anyrender::recording::LayerCommand) -> Option<Quad> {
     Some(Quad { source, nearest: false, rect, uv: Affine::IDENTITY, color: [0.0; 4] })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    pub layer: anyrender::recording::LayerCommand,
+    pub within: Option<Rect>,
+}
+
 /// `commands` cut at every `PushLayer` that [`backdrop_quad`] accepts: `parts[0]` holds what comes before the first
 /// such layer and `parts[i]` the layer `i - 1` and what follows it up to the next one, so `parts.len() ==
-/// layers.len() + 1`. Each part after the first starts by opening again the layers open at its cut, then that layer
-/// without its backdrop filter; each part before a cut ends by closing the layers open there. `layers[i]` is the cut
-/// layer as recorded, backdrop filter included. Commands without such a layer are one part equal to them.
-pub fn cut(commands: &[RenderCommand]) -> (Vec<Vec<RenderCommand>>, Vec<anyrender::recording::LayerCommand>) {
+/// cuts.len() + 1`. Each part after the first starts by opening again the layers open at its cut, then that layer
+/// without its backdrop filter; each part before a cut ends by closing the layers open there. `cuts[i].layer` is the
+/// cut layer as recorded, backdrop filter included, and `cuts[i].within` the intersection of the boxes (under their
+/// transforms) of the clips of the clip and normal layers open around it, or `None` when none is open. Commands
+/// without such a layer are one part equal to them.
+pub fn cut(commands: &[RenderCommand]) -> (Vec<Vec<RenderCommand>>, Vec<Cut>) {
     let mut parts = vec![Vec::new()];
-    let mut layers = Vec::new();
-    let mut open: Vec<RenderCommand> = Vec::new();
+    let mut cuts = Vec::new();
+    let mut open: Vec<(RenderCommand, Option<Rect>)> = Vec::new();
+    let boxed = |t: Affine, clip: &kurbo::BezPath| Some(t.transform_rect_bbox(kurbo::Shape::bounding_box(clip)));
     for command in commands {
         match command {
             RenderCommand::PushLayer(l) if l.backdrop_filter.is_some() && backdrop_quad(l).is_some() => {
                 let last = parts.last_mut().unwrap();
                 last.extend(open.iter().map(|_| RenderCommand::PopLayer));
+                let within = open.iter().filter_map(|(_, r)| *r).reduce(|a, b| a.intersect(b));
                 let mut bare = l.clone();
                 bare.backdrop_filter = None;
-                let mut next = open.clone();
+                let mut next: Vec<RenderCommand> = open.iter().map(|(c, _)| c.clone()).collect();
                 next.push(RenderCommand::PushLayer(bare.clone()));
                 parts.push(next);
-                open.push(RenderCommand::PushLayer(bare));
-                layers.push(l.clone());
+                open.push((RenderCommand::PushLayer(bare), boxed(l.transform, &l.clip)));
+                cuts.push(Cut { layer: l.clone(), within });
             }
-            RenderCommand::PushLayer(_) | RenderCommand::PushClipLayer(_) | RenderCommand::PushMaskLayer(_) => {
-                open.push(command.clone());
+            RenderCommand::PushLayer(l) => {
+                open.push((command.clone(), boxed(l.transform, &l.clip)));
+                parts.last_mut().unwrap().push(command.clone());
+            }
+            RenderCommand::PushClipLayer(c) => {
+                open.push((command.clone(), boxed(c.transform, &c.clip)));
+                parts.last_mut().unwrap().push(command.clone());
+            }
+            RenderCommand::PushMaskLayer(_) => {
+                open.push((command.clone(), None));
                 parts.last_mut().unwrap().push(command.clone());
             }
             RenderCommand::PopLayer => {
@@ -153,7 +171,7 @@ pub fn cut(commands: &[RenderCommand]) -> (Vec<Vec<RenderCommand>>, Vec<anyrende
             _ => parts.last_mut().unwrap().push(command.clone()),
         }
     }
-    (parts, layers)
+    (parts, cuts)
 }
 
 /// The standard deviation and color matrix of `filter` when it is a Gaussian blur, optionally followed by one color
@@ -841,5 +859,22 @@ mod tests {
         tri.close_path();
         let triangle = vec![layer(tri, Affine::IDENTITY, Filter::single(FilterEffect::blur(4.0), area)), RenderCommand::PopLayer];
         assert!(quads(&triangle).is_none());
+    }
+    #[test]
+    fn a_cut_keeps_the_clips_open_around_its_glass() {
+        let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut clip = kurbo::BezPath::new();
+        clip.extend(Rect::new(0.0, 0.0, 50.0, 50.0).path_elements(0.1));
+        let commands = vec![
+            RenderCommand::PushClipLayer(anyrender::recording::ClipCommand { fill: Fill::NonZero, transform: Affine::translate((5.0, 0.0)), clip }),
+            layer(Rect::new(10.0, 10.0, 100.0, 100.0).to_path(0.1), Affine::IDENTITY, Filter::single(FilterEffect::blur(4.0), area)),
+            RenderCommand::PopLayer,
+            RenderCommand::PopLayer,
+        ];
+        let (parts, cuts) = cut(&commands);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(cuts[0].within, Some(Rect::new(5.0, 0.0, 55.0, 50.0)));
+        let (_, alone) = cut(&commands[1..3]);
+        assert_eq!(alone[0].within, None);
     }
 }
