@@ -158,16 +158,19 @@ fn anyrender_paint_to_vello_gpu_paint<'a>(
 pub struct ExternalTextures {
     bindings: TextureBindings,
     ids: FxHashSet<ResourceId>,
+    views: rustc_hash::FxHashMap<ResourceId, TextureView>,
 }
 
 impl ExternalTextures {
     pub fn insert(&mut self, id: ResourceId, view: TextureView) {
         self.ids.insert(id);
+        self.views.insert(id, view.clone());
         self.bindings.insert(TextureId(id.into_ffi()), view);
     }
 
     pub fn remove(&mut self, id: ResourceId) {
         if self.ids.remove(&id) {
+            self.views.remove(&id);
             self.bindings.remove(TextureId(id.into_ffi()));
         }
     }
@@ -178,6 +181,11 @@ impl ExternalTextures {
 
     pub fn bindings(&self) -> &TextureBindings {
         &self.bindings
+    }
+
+    /// The view of every texture inserted and not removed, by its id.
+    pub fn views(&self) -> &rustc_hash::FxHashMap<ResourceId, TextureView> {
+        &self.views
     }
 }
 

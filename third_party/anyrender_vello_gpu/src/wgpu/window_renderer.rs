@@ -44,6 +44,7 @@ struct ActiveRenderState {
     render_surface: SurfaceRenderer<'static>,
     ui_cache: Option<UiCache>,
     stamps: StampCache,
+    quads: Option<super::quads::QuadRenderer>,
 }
 
 #[derive(Default)]
@@ -361,6 +362,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     texture_bindings: ExternalTextures::default(),
                     ui_cache: None,
                     stamps: StampCache::default(),
+                    quads: None,
                 },
             });
             on_ready();
@@ -637,8 +639,40 @@ impl VelloGpuWindowRenderer {
             }
         }
         let frame = anyrender::Scene { commands: super::stamp::merge_layers(frame), ..anyrender::Scene::new() };
-        self.render(|painter| frame.replay(painter, kurbo::Affine::IDENTITY));
+        let list = (std::env::var("BLITZ_QUADS").as_deref() != Ok("0")).then(|| super::quads::quads(&frame.commands)).flatten();
+        match list {
+            Some(list) => self.render_quads(&list, size),
+            None => self.render(|painter| frame.replay(painter, kurbo::Affine::IDENTITY)),
+        }
         self.config.base_color = base;
+    }
+
+    /// Draws `list` with the quad renderer into the window (`size` pixels), cleared first to the base color, and presents
+    /// it. Does nothing while the renderer is not active, and skips the frame when the window has no texture to draw on.
+    fn render_quads(&mut self, list: &[super::quads::Quad], size: (u32, u32)) {
+        let RenderState::Active(state) = &mut self.render_state else {
+            return;
+        };
+        debug_timer!(timer, feature = "log_frame_times");
+        let surface = &mut state.render_surface;
+        let Ok(view) = surface.target_texture_view() else {
+            surface.clear_surface_texture();
+            return;
+        };
+        let (device, queue) = (surface.device().clone(), surface.queue().clone());
+        let quads = state.quads.get_or_insert_with(|| super::quads::QuadRenderer::new(&device, &queue, DEFAULT_TEXTURE_FORMAT));
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("Quads") });
+        let [r, g, b, a] = self.config.base_color.premultiply().components;
+        quads.draw(&device, &queue, &mut encoder, &view, size, [r as f64, g as f64, b as f64, a as f64], list, state.texture_bindings.views());
+        queue.submit([encoder.finish()]);
+        timer.record_time("render");
+        drop(view);
+        if surface.maybe_blit_and_present().is_err() {
+            return;
+        }
+        timer.record_time("present");
+        let _ = device.poll(wgpu::PollType::Poll);
+        timer.print_times("quads: ");
     }
 
     /// Keeps the drawings of the pieces marked for stamping as images in a window-sized atlas and says how to draw each
@@ -776,9 +810,7 @@ impl VelloGpuWindowRenderer {
             return none();
         };
         let cache = &state.stamps;
-        let Some((_, id)) = cache.atlas else {
-            return none();
-        };
+        let atlas = cache.atlas.as_ref().map(|(_, id)| *id);
         cache
             .slots
             .iter()
@@ -788,7 +820,7 @@ impl VelloGpuWindowRenderer {
                 let (b, area, now) = (slot.bounds?, slot.area.filter(|_| slot.changes < 3)?, now?);
                 let own = linear(now) == linear(slot.origin);
                 let at = area.origin();
-                Some((id, kurbo::Rect::from_origin_size(at, b.size()), screen_transform(slot.origin, now, b, at), own))
+                Some((atlas?, kurbo::Rect::from_origin_size(at, b.size()), screen_transform(slot.origin, now, b, at), own))
             })
             .collect()
     }

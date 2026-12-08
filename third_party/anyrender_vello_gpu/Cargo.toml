@@ -45,6 +45,10 @@ name = "anti_aliasing"
 path = "tests/anti_aliasing.rs"
 
 [[test]]
+name = "quads"
+path = "tests/quads.rs"
+
+[[test]]
 name = "stamp"
 path = "tests/stamp.rs"
 
@@ -66,6 +70,10 @@ version = "0.13.1"
 
 [dependencies.peniko]
 version = "0.6"
+
+[dependencies.bytemuck]
+version = "1"
+features = ["derive"]
 
 [dependencies.rustc-hash]
 version = "2"
