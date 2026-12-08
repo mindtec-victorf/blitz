@@ -167,11 +167,7 @@ pub fn repaint(image: &mut [u8], w: u32, h: u32, scene: &Scene, scale: f64, at: 
             (at.1 + y1) as f64 / scale,
         );
         let part = within(scene, region);
-        let buf = anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
-            |p| part.replay(p, place),
-            pw,
-            ph,
-        );
+        let buf = crate::render_cpu(|p| part.replay(p, place), pw, ph);
         for row in 0..ph {
             let to = (((y0 + row) * w + x0) * 4) as usize;
             let from = (row * pw * 4) as usize;

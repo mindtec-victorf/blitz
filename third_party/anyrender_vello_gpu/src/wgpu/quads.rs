@@ -304,7 +304,8 @@ impl QuadRenderer {
         }
     }
 
-    /// Draws `quads` in order into `view` (`size` pixels), which is first cleared to the premultiplied `clear`, with
+    /// Draws `quads` in order into `view` (`size` pixels), which is first cleared to the premultiplied `clear` when it is
+    /// given and keeps its pixels otherwise, with
     /// the commands recorded in `encoder`. A resource is looked up in `views` and a quad whose resource is missing is
     /// skipped; an image is uploaded the first frame it is drawn and kept while frames keep drawing it, then dropped
     /// after 120 frames without it.
@@ -315,7 +316,7 @@ impl QuadRenderer {
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         size: (u32, u32),
-        clear: [f64; 4],
+        clear: Option<[f64; 4]>,
         quads: &[Quad],
         views: &FxHashMap<ResourceId, wgpu::TextureView>,
     ) {
@@ -405,7 +406,7 @@ impl QuadRenderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] }),
+                    load: clear.map_or(wgpu::LoadOp::Load, |c| wgpu::LoadOp::Clear(wgpu::Color { r: c[0], g: c[1], b: c[2], a: c[3] })),
                     store: wgpu::StoreOp::Store,
                 },
             })],

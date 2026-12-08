@@ -307,16 +307,23 @@ version = "0.1.0"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
+ "anyrender_vello_gpu",
  "blitz-dom",
  "blitz-html",
  "blitz-net",
  "blitz-paint",
  "blitz-traits",
+ "bytemuck",
  "image",
  "peniko",
+ "pollster 0.4.0",
  "reqwest",
  "tokio",
  "url",
+ "vello_common",
+ "vello_gpu",
+ "wgpu 30.0.1",
+ "wgpu_context",
 ]
 
 [[package]]

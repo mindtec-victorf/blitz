@@ -663,7 +663,7 @@ impl VelloGpuWindowRenderer {
         let quads = state.quads.get_or_insert_with(|| super::quads::QuadRenderer::new(&device, &queue, DEFAULT_TEXTURE_FORMAT));
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("Quads") });
         let [r, g, b, a] = self.config.base_color.premultiply().components;
-        quads.draw(&device, &queue, &mut encoder, &view, size, [r as f64, g as f64, b as f64, a as f64], list, state.texture_bindings.views());
+        quads.draw(&device, &queue, &mut encoder, &view, size, Some([r as f64, g as f64, b as f64, a as f64]), list, state.texture_bindings.views());
         queue.submit([encoder.finish()]);
         timer.record_time("render");
         drop(view);

@@ -136,7 +136,7 @@ fn quads_match_vello() {
         &mut encoder,
         &got.target_texture_view(),
         (SIZE, SIZE),
-        [0.0; 4],
+        Some([0.0; 4]),
         &quads(&rec.commands).unwrap(),
         textures.views(),
     );

@@ -18,6 +18,18 @@ pub struct UiLayers {
     pieces: Vec<(Piece, Vec<RenderCommand>)>,
 }
 
+impl UiLayers {
+    /// The node of each piece, in the order [`paint_pieces`] paints them: the live node, or the custom widget's node.
+    pub fn nodes(&self) -> Vec<NodeId> {
+        self.pieces
+            .iter()
+            .map(|(p, _)| match p {
+                Piece::Widget(id, _) | Piece::Node(id, ..) => *id,
+            })
+            .collect()
+    }
+}
+
 pub struct PaintedPiece {
     pub scene: Scene,
     pub open: usize,
@@ -202,14 +214,14 @@ impl PaintScene for SplitRecorder {
     }
 
     /// Records nothing (the scene is an empty placeholder for a piece) and notes a split point: the command index
-    /// and the open layer pushes. The split becomes inexact when an open layer is a mask or has opacity, blending or a
-    /// filter.
+    /// and the open layer pushes. The split becomes inexact when an open layer is a mask or has an opacity below
+    /// `1 - 1/512`, blending or a filter.
     fn append_scene(&mut self, _scene: Scene, _scene_transform: Affine) {
         for &index in &self.open {
             match &self.scene.commands[index] {
                 RenderCommand::PushClipLayer(_) => {}
                 RenderCommand::PushLayer(cmd)
-                    if cmd.alpha == 1.0
+                    if cmd.alpha >= 1.0 - 1.0 / 512.0
                         && cmd.blend == BlendMode::default()
                         && cmd.filter.is_none()
                         && cmd.backdrop_filter.is_none() => {}
@@ -224,9 +236,11 @@ impl PaintScene for SplitRecorder {
 /// painted again each frame ([`paint_pieces`]): each custom widget, and each node of `live` (with its descendants)
 /// that the paint reaches. `statics` has one scene more than there are pieces: the scene before each piece ends by
 /// closing the layers open around it, and the scene after it starts by opening them again, so drawing `statics[0]`,
-/// piece 0, `statics[1]`, ... in order gives what [`crate::paint_scene`] gives. Returns `None` when the document has
-/// sub-documents, when a layer open around a piece is a mask or has opacity, blending or a filter, or when a layer
-/// drawn after a piece blends with or filters what is under it.
+/// piece 0, `statics[1]`, ... in order gives what [`crate::paint_scene`] gives. With `cull`, only the elements that meet
+/// that rectangle (in the document's CSS px) are painted, as [`crate::paint_scene_within`] does. Returns `None` when the
+/// document has sub-documents, when a layer open around a piece is a mask or has an opacity below `1 - 1/512`, blending
+/// or a filter, or when a layer drawn after a piece blends with or filters what is under it.
+#[allow(clippy::too_many_arguments)]
 pub fn record_layers(
     doc: &mut BaseDocument,
     scale: f64,
@@ -235,6 +249,7 @@ pub fn record_layers(
     x_offset: u32,
     y_offset: u32,
     live: &HashSet<NodeId>,
+    cull: Option<Rect>,
 ) -> Option<UiLayers> {
     if !doc.sub_document_node_ids().is_empty() {
         return None;
@@ -257,6 +272,7 @@ pub fn record_layers(
         &map,
     );
     painter.capture = Some(&capture);
+    painter.cull = cull;
     painter.paint_scene(&mut rec);
     let pieces = capture.into_inner().pieces;
     if !rec.exact || pieces.len() != rec.splits.len() {
@@ -290,7 +306,8 @@ pub fn record_layers(
 /// with. A piece whose node is gone or has no size gives a scene with only the open layers and their pops. Each
 /// [`PaintedPiece`] holds the piece's `scene`, which starts with `open` layer pushes (the layers open around the piece)
 /// and ends with as many layer pops, and `stamp`: true for a live node, whose drawing the renderer may keep as an image
-/// and move, false for a custom widget.
+/// and move, false for a custom widget. With `cull`, a piece paints only the elements that meet that rectangle (in the
+/// document's CSS px).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_pieces(
     doc: &mut BaseDocument,
@@ -301,12 +318,14 @@ pub fn paint_pieces(
     height: u32,
     x_offset: u32,
     y_offset: u32,
+    cull: Option<Rect>,
 ) -> Vec<PaintedPiece> {
     #[allow(unused_mut)]
     let mut map: CustomWidgetSceneMap = HashMap::new();
     #[cfg(feature = "custom-widget")]
     crate::build_custom_widget_scenes(&mut map, doc, render_ctx, scale);
-    let painter = BlitzDomPainter::new(doc, scale, width, height, x_offset as f64, y_offset as f64, &map);
+    let mut painter = BlitzDomPainter::new(doc, scale, width, height, x_offset as f64, y_offset as f64, &map);
+    painter.cull = cull;
     let doc_id = doc.id();
     layers
         .pieces

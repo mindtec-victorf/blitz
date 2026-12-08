@@ -1,4 +1,4 @@
-use anyrender::{PaintScene, Scene};
+use anyrender::{ImageRenderer, PaintScene, Scene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::DocumentConfig;
 use blitz_html::HtmlDocument;
@@ -41,6 +41,7 @@ pub const LIVE_MAX: usize = 4;
 pub const LIVE_FRAME: Duration = Duration::from_millis(16);
 const LIVE_LOAD: Duration = Duration::from_secs(5);
 const REPAINT_SHARE: f64 = 0.6;
+const CPU_RENDERERS: usize = 4;
 
 /// The text of the page at `url`: the file it names for a `file:` URL, otherwise the body of a GET request run on the
 /// current Tokio runtime. An unreadable page, or one answered with an error status, comes back empty after its URL and
@@ -189,7 +190,7 @@ pub fn pieces_at(size: (f64, f64), scale: f64) -> Vec<((u32, u32, u32, u32), Rec
 /// premultiplied RGBA image of the piece's size, with the same pixels the piece has in the whole texture.
 pub fn bake_piece(scene: &Scene, scale: f64, piece: (u32, u32, u32, u32)) -> ImageData {
     let (x, y, w, h) = piece;
-    let buf = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+    let buf = render_cpu(
         |p| {
             scene.replay(
                 p,
@@ -200,6 +201,40 @@ pub fn bake_piece(scene: &Scene, scale: f64, piece: (u32, u32, u32, u32)) -> Ima
         h,
     );
     rgba(buf, w, h)
+}
+
+/// The premultiplied RGBA pixels, `w` x `h`, of what `draw` paints on the CPU from a transparent start. Each thread
+/// keeps up to `CPU_RENDERERS` renderers, of sizes rounded up to multiples of 64 px and most recently used first, so a
+/// later call of a size that rounds the same way reuses one with its worker threads.
+pub(crate) fn render_cpu(draw: impl FnOnce(&mut <VelloCpuImageRenderer as ImageRenderer>::ScenePainter<'_>), w: u32, h: u32) -> Vec<u8> {
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<((u32, u32), VelloCpuImageRenderer)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let size = (w.max(1).div_ceil(64) * 64, h.max(1).div_ceil(64) * 64);
+    KEPT.with_borrow_mut(|kept| {
+        let i = match kept.iter().position(|(s, _)| *s == size) {
+            Some(i) => i,
+            None => {
+                kept.truncate(CPU_RENDERERS - 1);
+                kept.push((size, VelloCpuImageRenderer::new(size.0, size.1)));
+                kept.len() - 1
+            }
+        };
+        let mut entry = kept.remove(i);
+        entry.1.reset();
+        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+        entry.1.render(draw, &mut buf);
+        kept.insert(0, entry);
+        if size.0 == w {
+            buf.truncate((w * h * 4) as usize);
+            return buf;
+        }
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for row in buf.chunks_exact((size.0 * 4) as usize).take(h as usize) {
+            out.extend_from_slice(&row[..(w * 4) as usize]);
+        }
+        out
+    })
 }
 
 /// A `w` x `h` premultiplied RGBA image of the pixels `buf`.
@@ -440,13 +475,17 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
 }
 
 /// Starts a thread that opens the page at `url` as [`open`] does with the size of `rect`, its box on the board, waiting
-/// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`; then, until stopped, at most once every
-/// `LIVE_FRAME`, while [`live_piece`] finds part of it in sight for the camera and view in `view`, resolves its style
-/// and layout at the seconds elapsed since it opened and records with [`paint_within`] only the part in sight. When the
-/// piece and scale [`live_piece`] gives are those of the previous frame and [`damage::changed_area`] finds the changes
-/// cover less than `REPAINT_SHARE` of it, only those areas are rasterized again over the previous frame
-/// ([`damage::repaint`]), and a frame with no change is not stored at all; otherwise the whole piece is rasterized on the
-/// CPU. Each new frame is stored as the latest and `wake` is called. While no part is in sight it only waits.
+/// up to `LIVE_LOAD` for its resources, inside the Tokio runtime `handle`, and a second thread that rasterizes what the
+/// first records, so one frame is rasterized while the next is resolved and recorded. Until stopped, while
+/// [`live_piece`] finds part of the page in sight for the camera and view in `view`, the first thread resolves its style
+/// and layout at the seconds elapsed since it opened, records with [`paint_within`] only the part in sight and hands the
+/// recording to the second, waiting while the second is still busy with the one before; it does so at most once every
+/// `LIVE_FRAME` while the piece covers at least a quarter of the view, every two while it covers at least a twentieth,
+/// and every four otherwise. When the piece and scale are those of the previous recording and
+/// [`damage::changed_area`] finds the changes cover less than `REPAINT_SHARE` of it, the second thread rasterizes only
+/// those areas again over the previous frame ([`damage::repaint`]), and a recording with no change gives no frame;
+/// otherwise it rasterizes the whole piece on the CPU. Each new frame is stored as the latest and `wake` is called.
+/// While no part is in sight the first thread only waits.
 pub fn spawn_live(
     url: Url,
     rect: Rect,
@@ -457,45 +496,56 @@ pub fn spawn_live(
     let size = (rect.width(), rect.height());
     let live = Live { stop: Arc::new(AtomicBool::new(false)), frame: Arc::new(Mutex::new(None)), rect };
     let (stop, slot) = (live.stop.clone(), live.frame.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Scene, f64, (u32, u32, u32, u32), Rect)>(1);
+    std::thread::spawn(move || {
+        let mut last: Option<(Scene, (u32, u32, u32, u32), f64, Vec<u8>)> = None;
+        while let Ok((scene, scale, piece, seen)) = rx.recv() {
+            let (x, y, pw, ph) = piece;
+            let areas = last
+                .as_ref()
+                .filter(|(_, p, s, _)| *p == piece && *s == scale)
+                .and_then(|(old, ..)| damage::changed_area(old, &scene));
+            let full = (pw as f64) * (ph as f64);
+            let small = areas.as_ref().is_some_and(|a| {
+                a.iter().map(|r| r.intersect(seen).area() * scale * scale).sum::<f64>() < full * REPAINT_SHARE
+            });
+            let pixels = match (areas, last.take()) {
+                (Some(a), Some((_, _, _, mut pixels))) if small => {
+                    if a.is_empty() {
+                        last = Some((scene, piece, scale, pixels));
+                        continue;
+                    }
+                    damage::repaint(&mut pixels, pw, ph, &scene, scale, (x, y), &a);
+                    pixels
+                }
+                _ => bake_piece(&scene, scale, piece).data.data().to_vec(),
+            };
+            let image = rgba(pixels.clone(), pw, ph);
+            last = Some((scene, piece, scale, pixels));
+            *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (x, y) }));
+            wake();
+        }
+    });
     std::thread::spawn(move || {
         let _guard = handle.enter();
         let (mut doc, _) = open(&url, size, LIVE_LOAD);
         let start = Instant::now();
-        let mut last: Option<(Scene, (u32, u32, u32, u32), f64, Vec<u8>)> = None;
         while !stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             let View { cam, w, h, .. } = *view.lock().unwrap();
+            let mut every = LIVE_FRAME;
             if let Some((scale, piece)) = live_piece(rect, cam, w, h) {
                 let (x, y, pw, ph) = piece;
+                let share = pw as f64 * ph as f64 * (cam.0 / scale).powi(2) / (w * h).max(1.0);
+                every = LIVE_FRAME * if share >= 0.25 { 1 } else if share >= 0.05 { 2 } else { 4 };
                 let seen = Rect::new(x as f64 / scale, y as f64 / scale, (x + pw) as f64 / scale, (y + ph) as f64 / scale);
                 doc.as_mut().resolve(start.elapsed().as_secs_f64());
                 let scene = paint_within(&mut doc, size, seen);
-                let areas = last
-                    .as_ref()
-                    .filter(|(_, p, s, _)| *p == piece && *s == scale)
-                    .and_then(|(old, ..)| damage::changed_area(old, &scene));
-                let full = (pw as f64) * (ph as f64);
-                let small = areas.as_ref().is_some_and(|a| {
-                    a.iter().map(|r| r.intersect(seen).area() * scale * scale).sum::<f64>() < full * REPAINT_SHARE
-                });
-                let pixels = match (areas, last.take()) {
-                    (Some(a), Some((_, _, _, mut pixels))) if small => {
-                        if a.is_empty() {
-                            last = Some((scene, piece, scale, pixels));
-                            std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));
-                            continue;
-                        }
-                        damage::repaint(&mut pixels, pw, ph, &scene, scale, (x, y), &a);
-                        pixels
-                    }
-                    _ => bake_piece(&scene, scale, piece).data.data().to_vec(),
-                };
-                let image = rgba(pixels.clone(), pw, ph);
-                last = Some((scene, piece, scale, pixels));
-                *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (x, y) }));
-                wake();
+                if tx.send((scene, scale, piece, seen)).is_err() {
+                    break;
+                }
             }
-            std::thread::sleep(LIVE_FRAME.saturating_sub(began.elapsed()));
+            std::thread::sleep(every.saturating_sub(began.elapsed()));
         }
     });
     live
@@ -1635,7 +1685,7 @@ mod tests {
                     .map(|p| (bake_piece(&scene, scale, p), (p.0, p.1)))
                     .collect()
             };
-            anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+            render_cpu(
                 |p| {
                     let texture = |_| images.iter().map(|(i, at)| (Tex::Image(i), scale, *at));
                     draw_board(

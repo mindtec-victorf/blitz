@@ -603,7 +603,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                 ui_painted = true;
                 let live = self.live.keys().copied().collect();
                 self.ui_layers = self.retained.and_then(|_| {
-                    blitz_paint::record_layers(&mut inner, scale, width, height, insets.left, insets.top, &live)
+                    blitz_paint::record_layers(&mut inner, scale, width, height, insets.left, insets.top, &live, None)
                 });
             }
             match (self.retained, &self.ui_layers) {
@@ -617,6 +617,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                         height,
                         insets.left,
                         insets.top,
+                        None,
                     );
                     let statics: Vec<&anyrender::Scene> = layers.statics.iter().collect();
                     let pieces: Vec<(&anyrender::Scene, usize, bool)> =

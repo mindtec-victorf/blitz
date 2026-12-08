@@ -23,6 +23,13 @@ tokio = { workspace = true, features = ["rt"] }
 url = { workspace = true }
 
 [dev-dependencies]
+anyrender_vello_gpu = { workspace = true }
+vello_gpu = "0.4"
+wgpu = { workspace = true }
+wgpu_context = { workspace = true }
+pollster = { workspace = true }
+bytemuck = "1"
+vello_common = "0.4"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 blitz-dom = { workspace = true, features = ["svg", "woff", "system-fonts"] }
 blitz-html = { workspace = true }
