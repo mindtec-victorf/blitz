@@ -8,8 +8,9 @@ use futures_channel::oneshot;
 use peniko::Color;
 use std::future::Future;
 use std::sync::Arc;
+use vello_common::reexports::gpu::RectU16;
 use vello_gpu::{
-    RenderOptions, RenderSize, RenderTarget, RenderTargetConfig, Renderer as VelloGpuRenderer,
+    ClearSettings, TargetInit, RenderOptions, RenderSize, RenderTarget, RenderTargetConfig, Renderer as VelloGpuRenderer,
     Resources, Scene as VelloGpuScene,
 };
 use wgpu::{
@@ -42,6 +43,25 @@ struct ActiveRenderState {
     texture_bindings: ExternalTextures,
     render_surface: SurfaceRenderer<'static>,
     ui_cache: Option<UiCache>,
+    stamps: StampCache,
+}
+
+#[derive(Default)]
+struct StampCache {
+    size: (u32, u32),
+    atlas: Option<(TextureView, ResourceId)>,
+    shelf: Option<super::stamp::Shelf>,
+    slots: Vec<Option<StampSlot>>,
+}
+
+struct StampSlot {
+    commands: Vec<RenderCommand>,
+    origin: kurbo::Affine,
+    last: kurbo::Affine,
+    bounds: Option<kurbo::Rect>,
+    area: Option<kurbo::Rect>,
+    fresh: bool,
+    changes: u8,
 }
 
 struct UiCache {
@@ -340,6 +360,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     render_surface,
                     texture_bindings: ExternalTextures::default(),
                     ui_cache: None,
+                    stamps: StampCache::default(),
                 },
             });
             on_ready();
@@ -550,22 +571,11 @@ impl VelloGpuWindowRenderer {
                     layers.push(None);
                     continue;
                 }
-                let view = spare.pop().unwrap_or_else(|| {
-                    device
-                        .create_texture(&wgpu::TextureDescriptor {
-                            label: Some("Retained UI layer"),
-                            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: DEFAULT_TEXTURE_FORMAT,
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                        })
-                        .create_view(&TextureViewDescriptor::default())
-                });
+                let view = spare.pop().unwrap_or_else(|| window_texture(&device, size, "Retained UI layer"));
                 let base = if k == 0 { self.config.base_color } else { Color::TRANSPARENT };
-                self.render_to_view(&view, base, |painter| scene.replay(painter, kurbo::Affine::IDENTITY));
+                self.render_to_view(&view, base, TargetInit::Clear(ClearSettings::default()), |painter| {
+                    scene.replay(painter, kurbo::Affine::IDENTITY)
+                });
                 let id = ResourceId::new();
                 let RenderState::Active(state) = &mut self.render_state else {
                     return;
@@ -602,35 +612,197 @@ impl VelloGpuWindowRenderer {
         if opaque_first {
             self.config.base_color = Color::TRANSPARENT;
         }
-        self.render(|painter| {
-            for (k, layer) in layers.iter().enumerate() {
-                if simple(statics[k]) {
-                    statics[k].replay(painter, kurbo::Affine::IDENTITY);
-                } else if let Some((id, path)) = layer {
-                    let brush = peniko::ImageBrush {
-                        image: *id,
-                        sampler: peniko::ImageSampler::new().with_quality(peniko::ImageQuality::Low),
-                    };
-                    painter.fill(
-                        peniko::Fill::NonZero,
-                        kurbo::Affine::IDENTITY,
-                        anyrender::Paint::Resource(brush),
-                        None,
-                        path,
-                        AntiAliasing::Enabled,
-                    );
-                }
-                if let Some((piece, _, _)) = pieces.get(k) {
-                    piece.replay(painter, kurbo::Affine::IDENTITY);
-                }
+        let stamped = self.stamp_pieces(pieces, size);
+        let mut frame: Vec<RenderCommand> = Vec::new();
+        for (k, layer) in layers.iter().enumerate() {
+            if simple(statics[k]) {
+                frame.extend(statics[k].commands.iter().cloned());
+            } else if let Some((id, path)) = layer {
+                let brush = peniko::ImageBrush {
+                    image: *id,
+                    sampler: peniko::ImageSampler::new().with_quality(peniko::ImageQuality::Low),
+                };
+                frame.push(image_fill(kurbo::Affine::IDENTITY, brush, path.clone()));
             }
-        });
+            match (pieces.get(k), stamped.get(k)) {
+                (Some((piece, open, _)), Some(Some((id, slot, onto, own)))) => {
+                    frame.extend(piece.commands[..*open].iter().cloned());
+                    let quality = if *own { peniko::ImageQuality::Low } else { peniko::ImageQuality::Medium };
+                    let brush = peniko::ImageBrush { image: *id, sampler: peniko::ImageSampler::new().with_quality(quality) };
+                    frame.push(image_fill(*onto, brush, kurbo::Shape::to_path(slot, 0.1)));
+                    frame.extend((0..*open).map(|_| RenderCommand::PopLayer));
+                }
+                (Some((piece, _, _)), _) => frame.extend(piece.commands.iter().cloned()),
+                _ => {}
+            }
+        }
+        let frame = anyrender::Scene { commands: super::stamp::merge_layers(frame), ..anyrender::Scene::new() };
+        self.render(|painter| frame.replay(painter, kurbo::Affine::IDENTITY));
         self.config.base_color = base;
     }
 
+    /// Keeps the drawings of the pieces marked for stamping as images in a window-sized atlas and says how to draw each
+    /// one: `Some((atlas, area of the atlas, transform onto the screen, whether the image is drawn at its own scale))`,
+    /// or `None` for a piece drawn from its commands. A piece's drawing is the commands between its open layer pushes and
+    /// their pops, compared under [`super::stamp::normalize`] with the drawing kept for the piece at the same index:
+    /// equal drawings reuse the image, moved, scaled or rotated. The image is drawn into the atlas again when the drawing
+    /// holds still for a frame at another scale, rotation or fraction of a pixel than the image was made at, and at once
+    /// when its scale is more than twice or less than half the image's. A piece whose drawing changed in three frames in a
+    /// row is drawn from its commands until it holds still for a frame. When any image is missing or stale, every kept
+    /// drawing is packed again ([`super::stamp::Shelf`]) and the atlas is redrawn in one pass, each drawing clipped to its
+    /// area; drawings that do not fit are drawn from their commands. The atlas and kept drawings are dropped when the
+    /// window size changes, and every piece is drawn from its commands when the environment variable `BLITZ_STAMPS` is
+    /// `0` or the renderer is not active.
+    fn stamp_pieces(
+        &mut self,
+        pieces: &[(&anyrender::Scene, usize, bool)],
+        size: (u32, u32),
+    ) -> Vec<Option<(ResourceId, kurbo::Rect, kurbo::Affine, bool)>> {
+        use super::stamp::{Shelf, atlas_transform, bounds, linear, normalize, screen_transform};
+        let none = || vec![None; pieces.len()];
+        if std::env::var("BLITZ_STAMPS").as_deref() == Ok("0") {
+            return none();
+        }
+        let RenderState::Active(state) = &mut self.render_state else {
+            return none();
+        };
+        let cache = &mut state.stamps;
+        if cache.size != size {
+            if let Some((_, id)) = cache.atlas.take() {
+                state.texture_bindings.remove(id);
+            }
+            cache.slots.clear();
+            cache.shelf = None;
+            cache.size = size;
+        }
+        cache.slots.resize_with(pieces.len(), || None);
+        let mut dirty = false;
+        let mut now = vec![None; pieces.len()];
+        for (k, (scene, open, stamp)) in pieces.iter().enumerate() {
+            let inner = &scene.commands[*open..scene.commands.len() - *open];
+            let Some((origin, commands)) = stamp.then(|| normalize(inner)).flatten() else {
+                cache.slots[k] = None;
+                continue;
+            };
+            now[k] = Some(origin);
+            match &mut cache.slots[k] {
+                Some(slot) if slot.commands == commands => {
+                    let phase = |t: kurbo::Affine| (t.translation().x.fract(), t.translation().y.fract());
+                    let settled = origin == slot.last
+                        && (linear(origin) != linear(slot.origin) || phase(origin) != phase(slot.origin));
+                    let ratio = (origin.determinant() / slot.origin.determinant()).abs().sqrt();
+                    if slot.changes >= 3 || settled || !(0.5..=2.0).contains(&ratio) {
+                        slot.origin = origin;
+                        slot.bounds = bounds(&slot.commands, linear(origin));
+                        slot.fresh = slot.bounds.is_some();
+                        dirty |= slot.fresh;
+                    }
+                    slot.changes = 0;
+                    slot.last = origin;
+                }
+                old => {
+                    let changes = old.as_ref().map_or(0, |s| s.changes.saturating_add(1));
+                    let area = old.as_ref().and_then(|s| s.area);
+                    let bounds = bounds(&commands, linear(origin));
+                    let fresh = changes < 3 && bounds.is_some();
+                    dirty |= fresh;
+                    *old = Some(StampSlot { commands, origin, last: origin, bounds, area, fresh, changes });
+                }
+            }
+        }
+        if dirty {
+            let device = state.render_surface.device().clone();
+            let view = cache
+                .atlas
+                .get_or_insert_with(|| {
+                    let view = window_texture(&device, size, "Stamp atlas");
+                    let id = ResourceId::new();
+                    state.texture_bindings.insert(id, view.clone());
+                    (view, id)
+                })
+                .0
+                .clone();
+            let fits = |slot: &StampSlot| {
+                slot.area.zip(slot.bounds).is_some_and(|(a, b)| a.width() >= b.width() && a.height() >= b.height())
+            };
+            let place = |shelf: &mut Shelf, b: kurbo::Rect| {
+                let (w, h) = ((b.width() * 1.25).ceil(), (b.height() * 1.25).ceil());
+                shelf.place(w as u32, h as u32).map(|(x, y)| kurbo::Rect::new(x as f64, y as f64, x as f64 + w, y as f64 + h))
+            };
+            let shelf = cache.shelf.get_or_insert_with(|| Shelf::new(size.0, size.1));
+            let mut full = false;
+            for slot in cache.slots.iter_mut().flatten().filter(|s| s.fresh && s.changes < 3 && !fits(s)) {
+                slot.area = slot.bounds.and_then(|b| place(shelf, b));
+                full |= slot.area.is_none();
+            }
+            if full {
+                let shelf = cache.shelf.insert(Shelf::new(size.0, size.1));
+                for slot in cache.slots.iter_mut().flatten() {
+                    slot.area = slot.bounds.filter(|_| slot.changes < 3).and_then(|b| place(shelf, b));
+                    slot.fresh = slot.area.is_some();
+                }
+            }
+            let drawings: Vec<(kurbo::Rect, kurbo::Affine, anyrender::Scene)> = cache
+                .slots
+                .iter_mut()
+                .flatten()
+                .filter_map(|slot| {
+                    if !std::mem::take(&mut slot.fresh) || slot.changes >= 3 {
+                        return None;
+                    }
+                    let (b, area) = (slot.bounds?, slot.area?);
+                    let commands = anyrender::Scene { commands: slot.commands.clone(), ..anyrender::Scene::new() };
+                    Some((area, atlas_transform(slot.origin, b, area.origin()), commands))
+                })
+                .collect();
+            let rects: Vec<RectU16> = if full {
+                vec![RectU16 { x0: 0, y0: 0, x1: size.0.min(u16::MAX as u32) as u16, y1: size.1.min(u16::MAX as u32) as u16 }]
+            } else {
+                drawings
+                    .iter()
+                    .map(|(a, _, _)| RectU16 { x0: a.x0 as u16, y0: a.y0 as u16, x1: a.x1 as u16, y1: a.y1 as u16 })
+                    .collect()
+            };
+            let clear = TargetInit::Clear(ClearSettings::Rects { color: peniko::color::AlphaColor::TRANSPARENT, rects: &rects });
+            self.render_to_view(&view, Color::TRANSPARENT, clear, |painter| {
+                for (area, into, commands) in &drawings {
+                    painter.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, area);
+                    commands.replay(painter, *into);
+                    painter.pop_layer();
+                }
+            });
+        }
+        let RenderState::Active(state) = &self.render_state else {
+            return none();
+        };
+        let cache = &state.stamps;
+        let Some((_, id)) = cache.atlas else {
+            return none();
+        };
+        cache
+            .slots
+            .iter()
+            .zip(now)
+            .map(|(slot, now)| {
+                let slot = slot.as_ref()?;
+                let (b, area, now) = (slot.bounds?, slot.area.filter(|_| slot.changes < 3)?, now?);
+                let own = linear(now) == linear(slot.origin);
+                let at = area.origin();
+                Some((id, kurbo::Rect::from_origin_size(at, b.size()), screen_transform(slot.origin, now, b, at), own))
+            })
+            .collect()
+    }
+
     /// Rasterizes what `draw_fn` paints, over `base` when it is not transparent, into `view` (window-sized, in the
-    /// renderer's target format), clearing it first, and submits the work at once.
-    fn render_to_view<F: FnOnce(&mut VelloGpuScenePainter<'_>)>(&mut self, view: &TextureView, base: Color, draw_fn: F) {
+    /// renderer's target format), first preparing `view` as `init` says (clearing all of it, some rectangles, or none),
+    /// and submits the work at once.
+    fn render_to_view<F: FnOnce(&mut VelloGpuScenePainter<'_>)>(
+        &mut self,
+        view: &TextureView,
+        base: Color,
+        init: TargetInit<'_>,
+        draw_fn: F,
+    ) {
         let RenderState::Active(state) = &mut self.render_state else {
             return;
         };
@@ -670,7 +842,11 @@ impl VelloGpuWindowRenderer {
                 &mut encoder,
                 RenderTarget { view, depth_view: Some(&state.depth_texture_view) },
                 state.texture_bindings.bindings(),
-                RenderOptions::default(),
+                {
+                    let mut options = RenderOptions::default();
+                    options.target_init = init;
+                    options
+                },
             )
             .expect("failed to render to texture");
         ImageManager::new(
@@ -736,6 +912,35 @@ fn coverage(scene: &anyrender::Scene, size: (u32, u32)) -> Vec<kurbo::Rect> {
         }
     }
     rects
+}
+
+/// A fill of `shape` under `transform` with the image `brush`, anti-aliased, as a recorded command.
+fn image_fill(transform: kurbo::Affine, brush: peniko::ImageBrush<ResourceId>, shape: kurbo::BezPath) -> RenderCommand {
+    RenderCommand::Fill(anyrender::recording::FillCommand {
+        fill: peniko::Fill::NonZero,
+        transform,
+        brush: anyrender::Paint::Resource(brush),
+        brush_transform: None,
+        shape,
+        anti_aliasing: AntiAliasing::Enabled,
+    })
+}
+
+/// A new `size` window-sized texture in the renderer's target format, usable as a render target and as a sampled
+/// texture, labelled `label`, and a view of it.
+fn window_texture(device: &wgpu::Device, size: (u32, u32), label: &'static str) -> TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEFAULT_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&TextureViewDescriptor::default())
 }
 
 fn present_mode_from_env() -> PresentMode {

@@ -1,16 +1,19 @@
 use anyrender::recording::RenderCommand;
 use kurbo::{Affine, Point, Rect, Shape, Vec2};
 
-/// Rewrites `commands` relative to an origin: the translation of the first command that carries a transform (every
-/// command but a layer pop). Each transform `t` becomes `translate(-origin) * t`, so two recordings of the same drawing
-/// under different translations give equal commands. Returns the origin and the rewritten commands, or `None` when no
-/// command carries a transform.
-pub fn normalize(commands: &[RenderCommand]) -> Option<(Vec2, Vec<RenderCommand>)> {
+/// Rewrites `commands` relative to an origin: the transform of the first command that carries one (every command but
+/// a layer pop). Each transform `t` becomes `origin⁻¹ * t` with its coefficients rounded to 1/4096, so two recordings of
+/// the same drawing under different translations and scales give equal commands. Returns the origin and the rewritten
+/// commands, or `None` when no command carries a transform or the origin cannot be inverted.
+pub fn normalize(commands: &[RenderCommand]) -> Option<(Affine, Vec<RenderCommand>)> {
     let mut out = commands.to_vec();
-    let origin = out.iter_mut().find_map(transform_mut)?.translation();
-    let shift = Affine::translate(-origin);
+    let origin = *out.iter_mut().find_map(transform_mut)?;
+    if origin.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let back = origin.inverse();
     for t in out.iter_mut().filter_map(transform_mut) {
-        *t = shift * *t;
+        *t = Affine::new((back * *t).as_coeffs().map(|c| (c * 4096.0).round() / 4096.0));
     }
     Some((origin, out))
 }
@@ -55,33 +58,83 @@ pub fn command_bounds(cmd: &RenderCommand) -> Option<Rect> {
     }
 }
 
-/// The union of [`command_bounds`] over `commands`, rounded out to whole pixels and grown by one pixel, or `None` when
-/// they draw nothing.
-pub fn bounds(commands: &[RenderCommand]) -> Option<Rect> {
+/// The union of [`command_bounds`] over `commands` drawn under `transform`, rounded out to whole pixels and grown by one
+/// pixel, or `None` when they draw nothing.
+pub fn bounds(commands: &[RenderCommand], transform: Affine) -> Option<Rect> {
     commands
         .iter()
-        .filter_map(command_bounds)
+        .filter_map(|cmd| {
+            let mut cmd = cmd.clone();
+            if let Some(t) = transform_mut(&mut cmd) {
+                *t = transform * *t;
+            }
+            command_bounds(&cmd)
+        })
         .reduce(|a, b| a.union(b))
         .map(|r| r.expand().inflate(1.0, 1.0))
 }
 
-/// The transform that draws commands normalized at `origin` (see [`normalize`]) into an atlas so that their
-/// [`bounds`] `b` land at `slot`, keeping the fractional part of `origin` so that the pixel grid meets the drawing as it
-/// does on screen.
-pub fn atlas_transform(origin: Vec2, b: Rect, slot: Point) -> Affine {
-    Affine::translate(slot.to_vec2() - b.origin().to_vec2() + fract(origin))
+/// The part of `origin` without its translation.
+pub fn linear(origin: Affine) -> Affine {
+    origin.with_translation(Vec2::ZERO)
+}
+
+/// The transform that draws commands normalized at `origin` (see [`normalize`]) into an atlas at the scale and rotation
+/// of `origin`, so that their [`bounds`] `b` under [`linear`]`(origin)` land at `slot`, keeping the fractional part of
+/// the translation of `origin` so that the pixel grid meets the drawing as it does on screen.
+pub fn atlas_transform(origin: Affine, b: Rect, slot: Point) -> Affine {
+    Affine::translate(slot.to_vec2() - b.origin().to_vec2() + fract(origin.translation())) * linear(origin)
 }
 
 /// The transform that draws the atlas area `slot` (filled with [`atlas_transform`] for a drawing normalized at
-/// `stamped`) where the same drawing normalized at `now` belongs on screen. When `now - stamped` is whole pixels, atlas
-/// pixels land exactly on screen pixels.
-pub fn screen_transform(stamped: Vec2, now: Vec2, b: Rect, slot: Point) -> Affine {
-    Affine::translate(now - fract(stamped) + b.origin().to_vec2() - slot.to_vec2())
+/// `stamped`) where the same drawing normalized at `now` belongs on screen. When `now` and `stamped` share their scale and
+/// rotation and their translations differ by whole pixels, atlas pixels land exactly on screen pixels; otherwise the
+/// image is scaled or rotated by `linear(now) * linear(stamped)⁻¹`.
+pub fn screen_transform(stamped: Affine, now: Affine, b: Rect, slot: Point) -> Affine {
+    Affine::translate(now.translation())
+        * linear(now)
+        * linear(stamped).inverse()
+        * Affine::translate(b.origin().to_vec2() - fract(stamped.translation()) - slot.to_vec2())
 }
 
 /// The fractional parts of `v`, each in `[0, 1)`.
 fn fract(v: Vec2) -> Vec2 {
     Vec2::new(v.x - v.x.floor(), v.y - v.y.floor())
+}
+
+/// `commands` with every layer pop that is followed, after only other such pops, by a push of the same layer removed
+/// together with that push, so that a layer closed and opened again at once stays open instead. Draws the same as
+/// `commands` when they are balanced.
+pub fn merge_layers(commands: Vec<RenderCommand>) -> Vec<RenderCommand> {
+    let mut out = Vec::with_capacity(commands.len());
+    let mut open: Vec<RenderCommand> = Vec::new();
+    let mut closing = 0;
+    for cmd in commands {
+        match cmd {
+            RenderCommand::PopLayer => closing += 1,
+            RenderCommand::PushLayer(_) | RenderCommand::PushClipLayer(_) | RenderCommand::PushMaskLayer(_)
+                if closing > 0 && open[open.len() - closing] == cmd =>
+            {
+                closing -= 1;
+            }
+            cmd => {
+                for _ in 0..closing {
+                    open.pop();
+                    out.push(RenderCommand::PopLayer);
+                }
+                closing = 0;
+                if matches!(
+                    cmd,
+                    RenderCommand::PushLayer(_) | RenderCommand::PushClipLayer(_) | RenderCommand::PushMaskLayer(_)
+                ) {
+                    open.push(cmd.clone());
+                }
+                out.push(cmd);
+            }
+        }
+    }
+    out.extend((0..closing).map(|_| RenderCommand::PopLayer));
+    out
 }
 
 pub struct Shelf {

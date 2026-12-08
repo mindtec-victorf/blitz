@@ -2,7 +2,7 @@
 
 use anyrender::recording::{RenderCommand, Scene as Recording};
 use anyrender::{AntiAliasing, BoxShadowKind, NonUniformRoundedRect, NonUniformRoundedRectRadii, Paint, PaintScene, ResourceId};
-use anyrender_vello_gpu::stamp::{Shelf, atlas_transform, bounds, normalize, screen_transform};
+use anyrender_vello_gpu::stamp::{Shelf, atlas_transform, bounds, linear, merge_layers, normalize, screen_transform};
 use anyrender_vello_gpu::{ExternalTextures, ImageCache, ImageManager, VelloGpuScenePainter};
 use kurbo::{Affine, Point, Rect, Vec2};
 use peniko::{Blob, Color, Fill, FontData};
@@ -11,15 +11,15 @@ use wgpu_context::{BufferRenderer, BufferRendererConfig, DeviceHandle};
 
 const SIZE: u32 = 128;
 
-/// Records a card (a shadowed rounded box, a stroke and two glyphs of the system's Arial, when it has one) at `at`, in
+/// Records a card (a shadowed rounded box, a stroke and two glyphs of the system's Arial, when it has one) under `at`, in
 /// `fill` color.
-fn card(at: Vec2, fill: Color) -> Recording {
+fn card(at: Affine, fill: Color) -> Recording {
     static FONT: std::sync::OnceLock<FontData> = std::sync::OnceLock::new();
     let font = FONT.get_or_init(|| {
         FontData::new(Blob::new(std::sync::Arc::new(std::fs::read("C:/Windows/Fonts/arial.ttf").unwrap_or_default())), 0)
     });
     let mut rec = Recording::new();
-    let t = Affine::translate(at);
+    let t = at;
     let rect = Rect::new(0.0, 0.0, 60.0, 36.0);
     rec.draw_box_shadow(
         t,
@@ -59,19 +59,41 @@ fn card(at: Vec2, fill: Color) -> Recording {
 
 #[test]
 fn normalize_ignores_translation() {
-    let (a_at, a) = normalize(&card(Vec2::new(10.0, 20.0), Color::WHITE).commands).unwrap();
-    let (b_at, b) = normalize(&card(Vec2::new(137.5, 4.0), Color::WHITE).commands).unwrap();
-    assert_eq!(a_at, Vec2::new(10.0, 20.0));
-    assert_eq!(b_at, Vec2::new(137.5, 4.0));
+    let (a_at, a) = normalize(&card(Affine::translate((10.0, 20.0)), Color::WHITE).commands).unwrap();
+    let (b_at, b) = normalize(&card(Affine::translate((137.5, 4.0)), Color::WHITE).commands).unwrap();
+    let (c_at, c) = normalize(&card(Affine::translate((3.3, 7.1)) * Affine::scale(0.0719), Color::WHITE).commands).unwrap();
+    assert_eq!(a_at, Affine::translate((10.0, 20.0)));
+    assert_eq!(b_at, Affine::translate((137.5, 4.0)));
+    assert_eq!(c_at, Affine::translate((3.3, 7.1)) * Affine::scale(0.0719));
     assert_eq!(a, b);
+    assert_eq!(a, c);
 }
 
 #[test]
 fn normalize_detects_change() {
-    let (_, a) = normalize(&card(Vec2::new(10.0, 20.0), Color::WHITE).commands).unwrap();
-    let (_, b) = normalize(&card(Vec2::new(10.0, 20.0), Color::from_rgb8(250, 250, 250)).commands).unwrap();
+    let (_, a) = normalize(&card(Affine::translate((10.0, 20.0)), Color::WHITE).commands).unwrap();
+    let (_, b) = normalize(&card(Affine::translate((10.0, 20.0)), Color::from_rgb8(250, 250, 250)).commands).unwrap();
     assert_ne!(a, b);
     assert!(normalize(&[RenderCommand::PopLayer]).is_none());
+}
+
+#[test]
+fn merge_layers_keeps_reopened_layers_open() {
+    let clip = |x: f64| {
+        let mut rec = Recording::new();
+        rec.push_clip_layer(Fill::NonZero, Affine::translate((x, 0.0)), &Rect::new(0.0, 0.0, 10.0, 10.0));
+        rec.commands.remove(0)
+    };
+    let dot = card(Affine::IDENTITY, Color::WHITE).commands.remove(1);
+    let (a, b, c) = (clip(0.0), clip(1.0), clip(2.0));
+    let pop = || RenderCommand::PopLayer;
+    let input = vec![
+        a.clone(), b.clone(), dot.clone(), pop(), pop(),
+        a.clone(), b.clone(), dot.clone(), pop(), pop(),
+        a.clone(), c.clone(), dot.clone(), pop(), pop(),
+    ];
+    let expected = vec![a, b, dot.clone(), dot.clone(), pop(), c, dot, pop(), pop()];
+    assert_eq!(merge_layers(input), expected);
 }
 
 #[test]
@@ -164,11 +186,12 @@ fn stamp_matches_direct_draw() {
     let depth = renderer.create_depth_texture_view(&RenderSize { width: SIZE as u16, height: SIZE as u16 });
     let mut gpu = Gpu { handle, renderer, resources, depth, cache: ImageCache::default(), textures: ExternalTextures::default() };
     for (stamped, now) in [
-        (Vec2::new(20.0, 30.0), Vec2::new(41.0, 57.0)),
-        (Vec2::new(20.5, 30.25), Vec2::new(47.5, 61.25)),
+        (Affine::translate((20.0, 30.0)), Affine::translate((41.0, 57.0))),
+        (Affine::translate((20.5, 30.25)), Affine::translate((47.5, 61.25))),
+        (Affine::translate((4.5, 6.25)) * Affine::scale(1.25), Affine::translate((14.5, 9.25)) * Affine::scale(1.25)),
     ] {
         let (origin, commands) = normalize(&card(stamped, Color::WHITE).commands).unwrap();
-        let b = bounds(&commands).unwrap();
+        let b = bounds(&commands, linear(origin)).unwrap();
         let slot = Point::new(3.0, 5.0);
         let into = atlas_transform(origin, b, slot);
         let atlas = gpu.draw(|p| Recording { commands: commands.clone(), ..Recording::new() }.replay(p, into));
@@ -187,5 +210,15 @@ fn stamp_matches_direct_draw() {
         eprintln!("stamped at {stamped:?}, drawn at {now:?}: worst channel difference {worst}, {drawn} drawn pixels");
         assert!(drawn > 500, "the card drew almost nothing");
         assert!(worst <= 1, "stamp differs from the direct drawing by {worst}");
+    }
+    let (origin, commands) = normalize(&card(Affine::translate((20.0, 30.0)), Color::WHITE).commands).unwrap();
+    let b = bounds(&commands, linear(origin)).unwrap();
+    let now = Affine::translate((10.0, 12.0)) * Affine::scale(1.25);
+    let onto = screen_transform(origin, now, b, Point::ORIGIN);
+    let at = atlas_transform(origin, b, Point::ORIGIN);
+    for p in [Point::new(0.0, 0.0), Point::new(60.0, 36.0), Point::new(8.0, 26.0)] {
+        let screen = onto * (at * p);
+        let expected = now * p;
+        assert!((screen - expected).hypot() < 1e-9, "{p:?}: {screen:?} instead of {expected:?}");
     }
 }
