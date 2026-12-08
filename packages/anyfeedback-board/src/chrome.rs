@@ -133,7 +133,7 @@ pub fn spawn_live(url: Url, rect: Rect, view: Arc<Mutex<View>>, wake: Arc<dyn Fn
                 Some((200, n, bytes)) => {
                     if let Some(image) = decode(&bytes) {
                         seq = n.parse().unwrap_or(seq);
-                        *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (x, y) }));
+                        *slot.lock().unwrap() = Some(Arc::new(Frame::whole(image, scale, (x, y))));
                         wake();
                     }
                 }

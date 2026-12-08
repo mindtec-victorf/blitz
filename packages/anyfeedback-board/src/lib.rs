@@ -240,6 +240,28 @@ pub(crate) fn render_cpu(draw: impl FnOnce(&mut <VelloCpuImageRenderer as ImageR
 }
 
 /// A `w` x `h` premultiplied RGBA image of the pixels `buf`.
+/// The part (x, y, width, height, in texture pixels) of `piece` (x, y, width, height of the texture of a page rasterized
+/// at `scale`) that `sheet` can paint: the box of what its fills, strokes, glyph runs, box shadows and filtered layers
+/// can paint ([`damage::command_bounds`]), scaled, rounded out and cut to the piece; none when that is empty.
+pub(crate) fn sheet_area(sheet: &Scene, scale: f64, piece: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    use anyrender::recording::RenderCommand as C;
+    let paints = |c: &&C| match c {
+        C::PushClipLayer(_) | C::PushMaskLayer(_) | C::PopLayer => false,
+        C::PushLayer(l) => l.filter.is_some(),
+        _ => true,
+    };
+    let b = sheet
+        .commands
+        .iter()
+        .filter(paints)
+        .filter_map(damage::command_bounds)
+        .reduce(|a, b| a.union(b))?;
+    let (x, y, w, h) = piece;
+    let px = Rect::new((b.x0 * scale).floor(), (b.y0 * scale).floor(), (b.x1 * scale).ceil(), (b.y1 * scale).ceil())
+        .intersect(Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64));
+    (px.width() > 0.0 && px.height() > 0.0).then(|| (px.x0 as u32, px.y0 as u32, px.width() as u32, px.height() as u32))
+}
+
 pub(crate) fn rgba(buf: Vec<u8>, w: u32, h: u32) -> ImageData {
     ImageData {
         data: Blob::from(buf),
@@ -434,12 +456,30 @@ pub fn baked_scene(scene: Scene, size: (f64, f64), animated: bool) -> Baked {
     }
 }
 
-/// A frame of a playing screen: the part of the page in view rasterized at `scale`, its top-left corner at pixel `at` of
-/// the page rasterized at that scale.
 pub struct Frame {
-    pub image: ImageData,
+    pub sheets: Vec<Option<(ImageData, (u32, u32))>>,
+    pub glasses: Vec<anyrender::recording::LayerCommand>,
     pub scale: f64,
     pub at: (u32, u32),
+    pub size: (u32, u32),
+}
+
+impl Frame {
+    /// The frame of one image `image` covering the piece at pixel `at` of the page rasterized at `scale`.
+    pub fn whole(image: ImageData, scale: f64, at: (u32, u32)) -> Frame {
+        let size = (image.width, image.height);
+        Frame { sheets: vec![Some((image, at))], glasses: Vec::new(), scale, at, size }
+    }
+
+    /// The pieces that draw the frame, in order: the image of sheet 0, then for each glass `i` the glass over the
+    /// frame's piece (`size` pixels at `at`) followed by the image of sheet `i + 1`; a sheet that paints nothing has no
+    /// image.
+    pub fn pieces(&self) -> impl Iterator<Item = Piece<'_>> {
+        let image = |k: usize| self.sheets[k].as_ref().map(|(image, at)| (Tex::Image(image), self.scale, *at));
+        image(0).into_iter().chain(self.glasses.iter().enumerate().flat_map(move |(i, g)| {
+            std::iter::once((Tex::Glass(g, self.size), self.scale, self.at)).chain(image(i + 1))
+        }))
+    }
 }
 
 pub struct Live {
@@ -486,7 +526,10 @@ pub fn paint_within(doc: &mut HtmlDocument, size: (f64, f64), within: Rect) -> S
 /// and every four otherwise. When the piece and scale are those of the previous recording and
 /// [`damage::changed_area`] finds the changes cover less than `REPAINT_SHARE` of it, the second thread rasterizes only
 /// those areas again over the previous frame ([`damage::repaint`]), and a recording with no change gives no frame;
-/// otherwise it rasterizes the whole piece on the CPU. Each new frame is stored as the latest and `wake` is called.
+/// otherwise it rasterizes the whole piece on the CPU. The recording is cut at its glasses ([`glass::split`]) and each
+/// sheet is rasterized on its own, as above, against the same sheet of the previous recording when the number of sheets
+/// and the sheet's part of the piece ([`sheet_area`], the whole piece for sheet 0) are unchanged: sheet 0 opaque, the
+/// others transparent over their part only. Each new frame ([`Frame`]) is stored as the latest and `wake` is called.
 /// While no part is in sight the first thread only waits.
 pub fn spawn_live(
     url: Url,
@@ -500,32 +543,62 @@ pub fn spawn_live(
     let (stop, paused, slot) = (live.stop.clone(), live.paused.clone(), live.frame.clone());
     let (tx, rx) = std::sync::mpsc::sync_channel::<(Scene, f64, (u32, u32, u32, u32), Rect)>(1);
     std::thread::spawn(move || {
-        let mut last: Option<(Scene, (u32, u32, u32, u32), f64, Vec<u8>)> = None;
+        type Kept = (Scene, Option<((u32, u32, u32, u32), Vec<u8>)>);
+        let mut last: Option<((u32, u32, u32, u32), f64, Vec<Kept>)> = None;
         while let Ok((scene, scale, piece, seen)) = rx.recv() {
-            let (x, y, pw, ph) = piece;
-            let areas = last
-                .as_ref()
-                .filter(|(_, p, s, _)| *p == piece && *s == scale)
-                .and_then(|(old, ..)| damage::changed_area(old, &scene));
-            let full = (pw as f64) * (ph as f64);
-            let small = areas.as_ref().is_some_and(|a| {
-                a.iter().map(|r| r.intersect(seen).area() * scale * scale).sum::<f64>() < full * REPAINT_SHARE
-            });
-            let pixels = match (areas, last.take()) {
-                (Some(a), Some((_, _, _, mut pixels))) if small => {
-                    if a.is_empty() {
-                        last = Some((scene, piece, scale, pixels));
-                        continue;
+            let cut = glass::split(&scene);
+            let mut old = last
+                .take()
+                .filter(|(p, s, kept)| *p == piece && *s == scale && kept.len() == cut.sheets.len())
+                .map(|(.., kept)| kept);
+            let mut changed = old.is_none();
+            let mut kept: Vec<Kept> = Vec::with_capacity(cut.sheets.len());
+            for (i, sheet) in cut.sheets.into_iter().enumerate() {
+                let area = if i == 0 { Some(piece) } else { sheet_area(&sheet, scale, piece) };
+                let before = old.as_mut().map(|o| std::mem::replace(&mut o[i], (Scene::new(), None)));
+                let Some(a) = area else {
+                    changed |= before.is_some_and(|(_, px)| px.is_some());
+                    kept.push((sheet, None));
+                    continue;
+                };
+                let (ax, ay, aw, ah) = a;
+                let pixels = match before {
+                    Some((old_scene, Some((old_a, mut pixels)))) if old_a == a => {
+                        let view = Rect::new(ax as f64 / scale, ay as f64 / scale, (ax + aw) as f64 / scale, (ay + ah) as f64 / scale).intersect(seen);
+                        match damage::changed_area(&old_scene, &sheet) {
+                            Some(areas) if areas.is_empty() => pixels,
+                            Some(areas)
+                                if areas.iter().map(|r| r.intersect(view).area() * scale * scale).sum::<f64>()
+                                    < (aw as f64) * (ah as f64) * REPAINT_SHARE =>
+                            {
+                                damage::repaint(&mut pixels, aw, ah, &sheet, scale, (ax, ay), &areas);
+                                changed = true;
+                                pixels
+                            }
+                            _ => {
+                                changed = true;
+                                bake_piece(&sheet, scale, a).data.data().to_vec()
+                            }
+                        }
                     }
-                    damage::repaint(&mut pixels, pw, ph, &scene, scale, (x, y), &a);
-                    pixels
-                }
-                _ => bake_piece(&scene, scale, piece).data.data().to_vec(),
-            };
-            let image = rgba(pixels.clone(), pw, ph);
-            last = Some((scene, piece, scale, pixels));
-            *slot.lock().unwrap() = Some(Arc::new(Frame { image, scale, at: (x, y) }));
-            wake();
+                    _ => {
+                        changed = true;
+                        bake_piece(&sheet, scale, a).data.data().to_vec()
+                    }
+                };
+                kept.push((sheet, Some((a, pixels))));
+            }
+            if changed {
+                let sheets = kept
+                    .iter()
+                    .map(|(_, px)| px.as_ref().map(|((ax, ay, aw, ah), pixels)| (rgba(pixels.clone(), *aw, *ah), (*ax, *ay))))
+                    .collect();
+                let (x, y, pw, ph) = piece;
+                let frame = Frame { sheets, glasses: cut.glasses, scale, at: (x, y), size: (pw, ph) };
+                *slot.lock().unwrap() = Some(Arc::new(frame));
+                wake();
+            }
+            last = Some((piece, scale, kept));
         }
     });
     std::thread::spawn(move || {
@@ -724,11 +797,11 @@ pub fn visible(rects: &[Rect], cam: (f64, f64, f64), view_w: f64, view_h: f64) -
         .collect()
 }
 
-/// What covers a piece of a screen's texture: an image of its pixels, or a solid color over (width, height) pixels.
 #[derive(Clone, Copy)]
 pub enum Tex<'a> {
     Image(&'a ImageData),
     Solid(Color, (u32, u32)),
+    Glass(&'a anyrender::recording::LayerCommand, (u32, u32)),
 }
 
 /// A piece of a screen's texture to draw: what covers it, the scale the texture was rasterized at and the pixel of the
@@ -737,8 +810,10 @@ pub type Piece<'a> = (Tex<'a>, f64, (u32, u32));
 
 /// Draws every screen, in its box `rects[k]`, visible in a `view_w` x `view_h` view for camera `(zoom, pan_x, pan_y)`
 /// over `background` (when given): as the pieces `texture(k)` returns for it, in that order, else by replaying the
-/// display list `scene(k)` returns, else, for a screen not loaded yet, as a white page. Returns how many screens were
-/// drawn.
+/// display list `scene(k)` returns, else, for a screen not loaded yet, as a white page. A piece is an image of texture
+/// pixels (`Tex::Image`), a solid color over (width, height) texture pixels (`Tex::Solid`), or a glass (`Tex::Glass`):
+/// its layer, recorded in the page's CSS px, opened with its backdrop filter and closed at once under the screen's
+/// placement, inside a clip of the piece's (width, height) texture pixels. Returns how many screens were drawn.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_board<'a, I: IntoIterator<Item = Piece<'a>>>(
     painter: &mut impl PaintScene,
@@ -775,6 +850,12 @@ pub fn draw_board<'a, I: IntoIterator<Item = Piece<'a>>>(
                     &Rect::new(0.0, 0.0, w as f64, h as f64),
                     anyrender::AntiAliasing::Enabled,
                 ),
+                Tex::Glass(l, (w, h)) => {
+                    painter.push_clip_layer(Fill::NonZero, place, &Rect::new(0.0, 0.0, w as f64, h as f64));
+                    painter.push_layer(l.fill, l.blend, l.alpha, at * Affine::scale(zoom) * l.transform, &l.clip, None, l.backdrop_filter.clone());
+                    painter.pop_layer();
+                    painter.pop_layer();
+                }
             }
             drawn = true;
         }
@@ -1490,7 +1571,7 @@ impl Engine {
                     };
                     (tex, SCALES[t], at)
                 })
-                .chain(playing.get(&k).map(|f| (Tex::Image(&f.image), f.scale, f.at)))
+                .chain(playing.get(&k).into_iter().flat_map(|f| f.pieces()))
         };
         let replay = tier(pick).is_none();
         let scene = |k: usize| screens[k].as_ref().filter(|_| replay).map(|s| &*s.scene);
@@ -1526,6 +1607,56 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn glass_cmd(clip: Rect) -> anyrender::recording::LayerCommand {
+        use anyrender::filters::{Filter, FilterEffect};
+        use peniko::kurbo::Shape;
+        anyrender::recording::LayerCommand {
+            fill: Fill::NonZero,
+            blend: peniko::BlendMode::default(),
+            alpha: 1.0,
+            transform: Affine::IDENTITY,
+            clip: clip.to_path(0.1),
+            filter: None,
+            backdrop_filter: Some(Arc::new(Filter::single(FilterEffect::blur(8.0), clip))),
+        }
+    }
+
+    #[test]
+    fn draw_board_puts_the_glass_between_the_sheets() {
+        use anyrender::recording::RenderCommand as C;
+        let img = rgba(vec![255; 4 * 4 * 4], 4, 4);
+        let glass = glass_cmd(Rect::new(10.0, 10.0, 60.0, 40.0));
+        let pieces = vec![
+            (Tex::Image(&img), 1.0, (0, 0)),
+            (Tex::Glass(&glass, (200, 100)), 1.0, (0, 0)),
+            (Tex::Image(&img), 1.0, (10, 20)),
+        ];
+        let mut rec = Scene::new();
+        draw_board(&mut rec, &[Rect::new(0.0, 0.0, 200.0, 100.0)], |_| pieces.clone(), |_| None, (2.0, 0.0, 0.0), 400.0, 300.0, None);
+        let kinds: Vec<&str> = rec.commands.iter().map(|c| match c {
+            C::Fill(_) => "fill",
+            C::PushClipLayer(_) => "clip",
+            C::PushLayer(l) if l.backdrop_filter.is_some() => "glass",
+            C::PopLayer => "pop",
+            _ => "other",
+        }).collect();
+        assert_eq!(kinds, ["fill", "clip", "glass", "pop", "pop", "fill"]);
+        let C::PushLayer(l) = &rec.commands[2] else { unreachable!() };
+        assert_eq!(l.transform, Affine::scale(2.0));
+    }
+
+    #[test]
+    fn a_sheet_is_cut_to_its_bounds() {
+        let mut sheet = Scene::new();
+        sheet.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &Rect::new(0.0, 0.0, 1440.0, 1280.0));
+        sheet.commands.push(anyrender::recording::RenderCommand::PushLayer(anyrender::recording::LayerCommand { backdrop_filter: None, ..glass_cmd(Rect::new(200.0, 300.0, 300.0, 350.0)) }));
+        sheet.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &Rect::new(200.0, 300.0, 300.0, 350.0), anyrender::AntiAliasing::Enabled);
+        sheet.pop_layer();
+        sheet.pop_layer();
+        assert_eq!(sheet_area(&sheet, 1.0, (0, 0, 1440, 1280)), Some((198, 298, 104, 54)));
+        assert_eq!(sheet_area(&sheet, 1.0, (0, 600, 1440, 600)), None);
+    }
 
     /// `tier` picks the smallest scale sharp enough for the zoom and replays the display list above 100%.
     #[test]
@@ -1953,6 +2084,6 @@ mod tests {
         }
         assert!(*frames.lock().unwrap() >= 3);
         let frame = live.frame.lock().unwrap().clone().unwrap();
-        assert_eq!((frame.scale, frame.at, frame.image.width, frame.image.height), (1.0, (0, 0), 200, 100));
+        assert_eq!((frame.scale, frame.at, frame.size, frame.sheets.len()), (1.0, (0, 0), (200, 100), 1));
     }
 }
