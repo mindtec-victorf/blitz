@@ -1030,7 +1030,20 @@ impl LayoutPassState<'_> {
             }
         }
 
-        let height = height / scale;
+        let (trim_top, trim_bottom) = if has_inline_content {
+            let style = self.nodes[node_id].primary_styles();
+            style.map_or((0.0, 0.0), |style| {
+                text_box_trim(
+                    &inline_layout.layout,
+                    style.get_text().text_box_trim,
+                    style.get_inherited_text().text_box_edge,
+                    trailing_empty_line,
+                )
+            })
+        } else {
+            (0.0, 0.0)
+        };
+        let height = (height - trim_top - trim_bottom) / scale;
         #[cfg(feature = "floats")]
         let height = if is_bfc_root {
             height.max(float_height_contribution)
@@ -1078,6 +1091,7 @@ impl LayoutPassState<'_> {
                 final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;
             taffy::compute_block_align_content_offset(align_content, free_space)
         };
+        let block_offset = block_offset - trim_top / scale;
         inline_layout.block_offset = block_offset;
         let line_box_top = container_pb.top + block_offset;
 
@@ -1380,6 +1394,60 @@ impl LayoutPassState<'_> {
 }
 
 #[inline(always)]
+/// Returns the space `text-box-trim` removes from the top of the first line box and the bottom of the last one, in
+/// layout units. Trimming the start moves the top edge to the over edge of the first line's first text run (cap
+/// height, x-height or ascent for `cap`, `ex` and every other keyword, falling back to the ascent when the font lacks
+/// the metric); trimming the end moves the bottom edge to the under edge of the last counted line (the baseline for
+/// `alphabetic`, the descent below it otherwise). `text-box-edge: auto` uses the text edges. A side is not trimmed when
+/// its line has no text run, and `skip_line` names a trailing empty line that does not count as the last line.
+fn text_box_trim(
+    layout: &parley::Layout<crate::node::TextBrush>,
+    trim: style::values::computed::TextBoxTrim,
+    edge: style::values::computed::TextBoxEdge,
+    skip_line: Option<usize>,
+) -> (f32, f32) {
+    use style::values::computed::{TextBoxEdge, TextBoxTrim};
+    use style::values::specified::text::TextEdgeKeyword;
+    if trim.is_empty() {
+        return (0.0, 0.0);
+    }
+    let (over, under) = match edge {
+        TextBoxEdge::Auto => (TextEdgeKeyword::Text, TextEdgeKeyword::Text),
+        TextBoxEdge::TextEdge(e) => (e.over, e.under),
+    };
+    let top = trim
+        .contains(TextBoxTrim::TRIM_START)
+        .then(|| layout.get(0))
+        .flatten()
+        .and_then(|line| {
+            let font = *line.runs().next()?.font_metrics();
+            let rise = match over {
+                TextEdgeKeyword::Cap => font.cap_height.unwrap_or(font.ascent),
+                TextEdgeKeyword::Ex => font.x_height.unwrap_or(font.ascent),
+                _ => font.ascent,
+            };
+            let m = line.metrics();
+            Some(m.baseline - rise - m.block_min_coord)
+        })
+        .unwrap_or(0.0);
+    let last = skip_line.unwrap_or(layout.len()).checked_sub(1);
+    let bottom = trim
+        .contains(TextBoxTrim::TRIM_END)
+        .then(|| last.and_then(|i| layout.get(i)))
+        .flatten()
+        .and_then(|line| {
+            let font = *line.runs().next()?.font_metrics();
+            let depth = match under {
+                TextEdgeKeyword::Alphabetic => 0.0,
+                _ => font.descent,
+            };
+            let m = line.metrics();
+            Some(m.block_max_coord - m.baseline - depth)
+        })
+        .unwrap_or(0.0);
+    (top, bottom)
+}
+
 fn f32_max(a: f32, b: f32) -> f32 {
     a.max(b)
 }
