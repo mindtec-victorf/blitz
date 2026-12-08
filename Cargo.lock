@@ -1168,6 +1168,7 @@ dependencies = [
  "taffy",
  "test-that",
  "usvg",
+ "wuff",
 ]
 
 [[package]]

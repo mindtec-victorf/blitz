@@ -1568,6 +1568,26 @@ impl BaseDocument {
         !self.pending_critical_resources.is_empty()
     }
 
+    /// Marks for recascade every element whose computed style used font metrics (`ch`, `ex`, `cap`,
+    /// `ic` units and the like), so those values resolve again against the fonts now registered.
+    fn recascade_font_metric_dependents(&mut self) {
+        use style::computed_value_flags::ComputedValueFlags;
+        let metric_flags = ComputedValueFlags::DEPENDS_ON_SELF_FONT_METRICS
+            | ComputedValueFlags::DEPENDS_ON_INHERITED_FONT_METRICS;
+        let dependents: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.primary_styles()
+                    .is_some_and(|style| style.flags.intersects(metric_flags))
+            })
+            .map(|(_, node)| node.id)
+            .collect();
+        for id in dependents {
+            self.nodes[id].set_restyle_hint(RestyleHint::RECASCADE_SELF);
+        }
+    }
+
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {
         self.pending_critical_resources.remove(&res.request_id);
 
@@ -1674,6 +1694,7 @@ impl BaseDocument {
 
                 // TODO: see if we can only invalidate if resolved fonts may have changed
                 self.invalidate_inline_contexts();
+                self.recascade_font_metric_dependents();
             }
             Resource::None => {
                 // Do nothing
